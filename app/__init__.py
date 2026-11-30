@@ -27,6 +27,8 @@ def create_app():
     app.config["HOST"] = os.getenv("HOST", "127.0.0.1")
     app.config["PORT"] = int(os.getenv("PORT", "8080"))
     app.config["PROXY_TIMEOUT"] = int(os.getenv("PROXY_TIMEOUT", "20"))
+    app.config["MAX_IMAGE_BYTES"] = int(os.getenv("MAX_IMAGE_BYTES", str(10 * 1024 * 1024)))
+    app.config["DOWNLOAD_DEADLINE"] = float(os.getenv("DOWNLOAD_DEADLINE", "60"))
     app.config["ENABLE_CACHE"] = env_bool("ENABLE_CACHE", False)
     app.config["CACHE_DIR"] = os.getenv("CACHE_DIR", ".cache")
     app.config["CACHE_TTL"] = int(os.getenv("CACHE_TTL", "86400"))

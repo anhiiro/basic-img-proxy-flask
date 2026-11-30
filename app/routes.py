@@ -43,6 +43,8 @@ def proxy_image():
         url=url,
         timeout=current_app.config["PROXY_TIMEOUT"],
         cache=current_app.extensions.get("image_cache"),
+        max_bytes=current_app.config["MAX_IMAGE_BYTES"],
+        deadline_seconds=current_app.config["DOWNLOAD_DEADLINE"],
     )
 
     if "error" in result:

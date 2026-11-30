@@ -1,4 +1,5 @@
 import logging
+import time
 from typing import Optional
 from urllib.parse import urljoin, urlparse
 
@@ -43,6 +44,33 @@ PASSTHROUGH_RESPONSE_HEADERS = {
 }
 
 
+class ImageTooLargeError(Exception):
+    pass
+
+
+class DeadlineExceededError(Exception):
+    pass
+
+
+def limited_chunks(chunks, max_bytes: int, deadline: float):
+    """Pass chunks through, aborting on size or total-time overrun.
+
+    The ``timeout`` given to requests only bounds each individual socket
+    read, so a server trickling one byte at a time could otherwise hold a
+    worker forever. ``deadline`` is an absolute ``time.monotonic()`` value.
+    """
+    received = 0
+    for chunk in chunks:
+        if not chunk:
+            continue
+        received += len(chunk)
+        if max_bytes and received > max_bytes:
+            raise ImageTooLargeError()
+        if time.monotonic() > deadline:
+            raise DeadlineExceededError()
+        yield chunk
+
+
 def build_request_headers(img_url: str) -> dict:
     parsed = urlparse(img_url)
     origin = f"{parsed.scheme}://{parsed.netloc}"
@@ -80,12 +108,12 @@ def error_result(status_code: int, message: str, **extra) -> dict:
     return {"error": {"error": message, **extra}, "status_code": status_code}
 
 
-def raw_stream(upstream: requests.Response, session: requests.Session):
+def raw_stream(upstream, session, max_bytes: int, deadline: float):
     """Relay the upstream body as-is, then release the connection."""
     try:
-        for chunk in upstream.raw.stream(CHUNK_SIZE, decode_content=False):
-            if chunk:
-                yield chunk
+        yield from limited_chunks(
+            upstream.raw.stream(CHUNK_SIZE, decode_content=False), max_bytes, deadline
+        )
     except Exception:
         # Headers are already sent, so the status cannot change any more;
         # the client simply receives a truncated body.
@@ -95,13 +123,15 @@ def raw_stream(upstream: requests.Response, session: requests.Session):
         session.close()
 
 
-def open_upstream(session: requests.Session, url: str, timeout: int):
+def open_upstream(session: requests.Session, url: str, timeout: int, deadline: float):
     """GET the URL, following redirects manually.
 
     Redirects are not delegated to requests so that every hop is validated
     against the SSRF rules before any connection is made.
     """
     for _ in range(MAX_REDIRECTS + 1):
+        if time.monotonic() > deadline:
+            raise DeadlineExceededError()
         validate_url(url)
         upstream = session.get(
             url,
@@ -134,18 +164,31 @@ def cached_result(cache: ImageCache, entry) -> dict:
     }
 
 
-def fetch_remote_image(url: str, timeout: int, cache: Optional[ImageCache] = None):
+def fetch_remote_image(
+    url: str,
+    timeout: int,
+    cache: Optional[ImageCache] = None,
+    max_bytes: int = 0,
+    deadline_seconds: float = 0,
+):
+    """Fetch ``url`` and return either a body result or an error result.
+
+    :param timeout: per-connect / per-read socket timeout in seconds.
+    :param max_bytes: maximum image size (0 = unlimited).
+    :param deadline_seconds: maximum total download time (0 = 3x timeout).
+    """
     if cache is not None:
         entry = cache.get(url)
         if entry is not None:
             return cached_result(cache, entry)
 
+    deadline = time.monotonic() + (deadline_seconds or timeout * 3)
     session = create_guarded_session()
     upstream = None
     handed_off = False
 
     try:
-        upstream = open_upstream(session, url, timeout)
+        upstream = open_upstream(session, url, timeout, deadline)
 
         # Never relay upstream error pages: their body and content type are
         # attacker-controlled (e.g. an HTML page served from our origin).
@@ -162,21 +205,35 @@ def fetch_remote_image(url: str, timeout: int, cache: Optional[ImageCache] = Non
                 415, "URL did not return a supported image", content_type=content_type
             )
 
+        # Reject early when the server announces an oversized body. The
+        # streamed byte count is still enforced since the header may lie.
+        declared_length = upstream.headers.get("Content-Length", "")
+        if max_bytes and declared_length.isdigit() and int(declared_length) > max_bytes:
+            raise ImageTooLargeError()
+
         if cache is not None:
             # iter_content wraps mid-stream failures into requests exceptions,
             # which are handled below; a failed write never leaves a partial
             # entry behind.
-            entry = cache.store(url, content_type, upstream.iter_content(CHUNK_SIZE))
+            entry = cache.store(
+                url,
+                content_type,
+                limited_chunks(upstream.iter_content(CHUNK_SIZE), max_bytes, deadline),
+            )
             return cached_result(cache, entry)
 
         handed_off = True
         return {
-            "body": raw_stream(upstream, session),
+            "body": raw_stream(upstream, session, max_bytes, deadline),
             "status_code": 200,
             "headers": [("Content-Type", content_type)]
             + filter_response_headers(upstream.headers),
         }
 
+    except ImageTooLargeError:
+        return error_result(413, "Image is too large", max_bytes=max_bytes)
+    except DeadlineExceededError:
+        return error_result(504, "Upstream download took too long")
     except UnsafeURLError as exc:
         return error_result(exc.status_code, str(exc))
     except requests.exceptions.Timeout:
