@@ -14,14 +14,21 @@ import json
 import logging
 import os
 import tempfile
+import threading
 import time
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Iterator, Optional
+from typing import BinaryIO, Iterable, Iterator, Optional
 
 logger = logging.getLogger(__name__)
 
 ENTRY_SUFFIX = ".img"
+LOCK_SUFFIX = ".lock"
+LOCK_POLL_SECONDS = 0.05
+EVICT_WRITE_FRACTION = 0.02
+EVICT_INTERVAL_SECONDS = 60
 TMP_PREFIX = ".tmp-"
 # Temp files older than this were left behind by a crashed worker.
 STALE_TMP_SECONDS = 3600
@@ -34,6 +41,22 @@ class CacheEntry:
     size: int
     body_offset: int
     created_at: float
+    # Open handle positioned at the body, set by ``open_entry`` only.
+    # Streaming from the handle opened at lookup time guarantees that the
+    # body matches the metadata even if the file is evicted, expired or
+    # replaced concurrently (POSIX keeps an unlinked open file readable).
+    file: Optional[BinaryIO] = None
+
+    @property
+    def etag(self) -> str:
+        # The file name identifies the URL and created_at the version, so a
+        # refetched image always gets a new validator.
+        return f"{self.path.stem[:16]}-{int(self.created_at * 1000):x}"
+
+    def close(self) -> None:
+        if self.file is not None:
+            self.file.close()
+            self.file = None
 
 
 class ImageCache:
@@ -47,26 +70,124 @@ class ImageCache:
         self.ttl_seconds = ttl_seconds
         self.max_bytes = max_bytes
 
+        # Eviction scans the whole directory, so it is throttled: a scan runs
+        # only after EVICT_WRITE_FRACTION of max_bytes has been written by
+        # this process, or EVICT_INTERVAL_SECONDS have passed. The cache may
+        # therefore briefly exceed max_bytes by roughly that margin.
+        self._scan_lock = threading.Lock()
+        self._bytes_since_scan = 0
+        self._last_scan = float("-inf")
+
     def _entry_path(self, url: str) -> Path:
         digest = hashlib.sha256(url.encode("utf-8")).hexdigest()
         # The URL's own extension is intentionally not reused: it is
         # attacker-controlled and must never influence the content type.
         return self.cache_dir / f"{digest}{ENTRY_SUFFIX}"
 
+    @contextmanager
+    def fill_lock(self, url: str, wait_seconds: float, stale_seconds: float = 300):
+        """Single-flight guard for filling one cache entry.
+
+        Only the holder downloads the URL; concurrent requests for the same
+        URL wait and then read the entry it stored instead of hitting the
+        upstream again. The lock is a file created with O_EXCL, so it works
+        across processes (e.g. several gunicorn workers) on POSIX and
+        Windows alike.
+
+        Yields ``(acquired, waited)``. If the lock cannot be taken within
+        ``wait_seconds`` the caller proceeds without it (``acquired`` is
+        False), trading deduplication for availability. A lock older than
+        ``stale_seconds`` is assumed to belong to a crashed worker.
+        """
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = self._entry_path(url).with_suffix(LOCK_SUFFIX)
+        # Unique owner token: a worker whose lock was taken over as stale
+        # must not delete the new owner's lock when it finally finishes.
+        token = f"{os.getpid()}-{uuid.uuid4().hex}".encode("ascii")
+        give_up_at = time.monotonic() + wait_seconds
+        waited = False
+        acquired = False
+
+        while True:
+            try:
+                fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except OSError:
+                # FileExistsError, or Windows "access denied" while the lock
+                # file is being deleted by another worker.
+                pass
+            else:
+                # Close right away: the lock is the file's existence, and an
+                # open handle would stop Windows from deleting a stale lock.
+                with os.fdopen(fd, "wb") as f:
+                    f.write(token)
+                acquired = True
+                break
+
+            if self._is_stale(lock_path, stale_seconds):
+                logger.warning("Removing stale cache lock %s", lock_path)
+                self._remove(lock_path)
+                if not lock_path.exists():
+                    continue
+
+            if time.monotonic() >= give_up_at:
+                break
+            waited = True
+            time.sleep(LOCK_POLL_SECONDS)
+
+        try:
+            yield acquired, waited
+        finally:
+            if acquired:
+                self._release_lock(lock_path, token)
+
+    @staticmethod
+    def _is_stale(lock_path: Path, stale_seconds: float) -> bool:
+        try:
+            return time.time() - lock_path.stat().st_mtime > stale_seconds
+        except OSError:
+            return False
+
+    def _release_lock(self, lock_path: Path, token: bytes) -> None:
+        try:
+            if lock_path.read_bytes() != token:
+                return  # taken over by another worker after being judged stale
+        except OSError:
+            return
+        self._remove(lock_path)
+
     def get(self, url: str) -> Optional[CacheEntry]:
+        """Return the entry's metadata only (no open file handle)."""
+        entry = self.open_entry(url)
+        if entry is not None:
+            entry.close()
+        return entry
+
+    def open_entry(self, url: str) -> Optional[CacheEntry]:
+        """Return the entry with an open handle; the caller must close it,
+        typically by consuming ``read_body``."""
         path = self._entry_path(url)
         try:
-            with open(path, "rb") as f:
-                meta = json.loads(f.readline())
-                body_offset = f.tell()
+            f = open(path, "rb")
         except FileNotFoundError:
             return None
-        except (OSError, ValueError):
+        except OSError:
+            logger.warning("Cannot open cache entry %s", path)
+            return None
+
+        try:
+            meta = json.loads(f.readline())
+            body_offset = f.tell()
+            content_type = meta["content_type"]
+            size = meta["size"]
+            created_at = meta["created_at"]
+        except (OSError, ValueError, KeyError):
+            f.close()
             logger.warning("Dropping unreadable cache entry %s", path)
             self._remove(path)
             return None
 
-        if self.ttl_seconds and time.time() - meta["created_at"] > self.ttl_seconds:
+        if self.ttl_seconds and time.time() - created_at > self.ttl_seconds:
+            f.close()
             self._remove(path)
             return None
 
@@ -78,10 +199,11 @@ class ImageCache:
 
         return CacheEntry(
             path=path,
-            content_type=meta["content_type"],
-            size=meta["size"],
+            content_type=content_type,
+            size=size,
             body_offset=body_offset,
-            created_at=meta["created_at"],
+            created_at=created_at,
+            file=f,
         )
 
     def store(self, url: str, content_type: str, chunks: Iterable[bytes]) -> CacheEntry:
@@ -127,7 +249,7 @@ class ImageCache:
                 # Windows refuses to replace a file another request is
                 # currently reading. The existing entry is for the same URL,
                 # so keep it and discard ours.
-                existing = self.get(url)
+                existing = self.open_entry(url)
                 if existing is None:
                     raise
                 self._remove(tmp_path)
@@ -137,15 +259,28 @@ class ImageCache:
             raise
 
         if self.max_bytes:
-            self.evict(keep=final_path)
+            self._maybe_evict(size, keep=final_path)
 
-        return CacheEntry(
-            path=final_path,
-            content_type=content_type,
-            size=size,
-            body_offset=header_width,
-            created_at=meta["created_at"],
+        entry = self.open_entry(url)
+        if entry is None:
+            raise OSError(f"Cache entry vanished right after being written: {final_path}")
+        return entry
+
+    def _maybe_evict(self, written: int, keep: Optional[Path] = None) -> None:
+        self._bytes_since_scan += written
+        due = (
+            self._bytes_since_scan >= self.max_bytes * EVICT_WRITE_FRACTION
+            or time.monotonic() - self._last_scan >= EVICT_INTERVAL_SECONDS
         )
+        # Never let two threads scan at once; the one that loses just skips.
+        if not due or not self._scan_lock.acquire(blocking=False):
+            return
+        try:
+            self._bytes_since_scan = 0
+            self._last_scan = time.monotonic()
+            self.evict(keep=keep)
+        finally:
+            self._scan_lock.release()
 
     def evict(self, keep: Optional[Path] = None) -> None:
         """Delete stale temp files and the least recently used entries
@@ -160,7 +295,7 @@ class ImageCache:
             except OSError:
                 continue
 
-            if path.name.startswith(TMP_PREFIX):
+            if path.name.startswith(TMP_PREFIX) or path.suffix == LOCK_SUFFIX:
                 if now - stat.st_mtime > STALE_TMP_SECONDS:
                     self._remove(path)
                 continue
@@ -180,13 +315,19 @@ class ImageCache:
 
     @staticmethod
     def read_body(entry: CacheEntry, chunk_size: int = 64 * 1024) -> Iterator[bytes]:
-        with open(entry.path, "rb") as f:
+        """Stream the body from the handle opened at lookup, then close it."""
+        try:
+            f = entry.file
+            if f is None:
+                raise ValueError("Entry has no open file; use open_entry()")
             f.seek(entry.body_offset)
             while True:
                 chunk = f.read(chunk_size)
                 if not chunk:
                     break
                 yield chunk
+        finally:
+            entry.close()
 
     @staticmethod
     def _remove(path: Path) -> None:

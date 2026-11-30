@@ -133,8 +133,64 @@ def test_api_key_required_when_configured(make_client, upstream, allow_loopback)
     client = make_client(API_KEY="s3cret")
     url = f"{upstream}/png"
     assert get_img(client, url).status_code == 401
-    assert get_img(client, url, query={"key": "wrong"}).status_code == 401
+    assert get_img(client, url, headers={"X-API-Key": "wrong"}).status_code == 401
     assert get_img(client, url, headers={"X-API-Key": "s3cret"}).status_code == 200
+
+
+def test_api_key_not_accepted_in_query(make_client, upstream, allow_loopback):
+    """Secrets in query strings leak into access logs."""
+    client = make_client(API_KEY="s3cret")
+    assert get_img(client, f"{upstream}/png", query={"key": "s3cret"}).status_code == 401
+
+
+def test_signed_url(make_client, upstream, allow_loopback):
+    from app.signing import build_signed_path
+
+    client = make_client(SIGNING_KEY="sign-me")
+    url = f"{upstream}/png"
+
+    assert client.get(build_signed_path("sign-me", url)).status_code == 200
+    assert client.get(build_signed_path("sign-me", url, ttl=60)).status_code == 200
+    assert get_img(client, url).status_code == 401
+    assert client.get(build_signed_path("wrong-key", url)).status_code == 403
+    # A signature is only valid for the URL it was made for.
+    other = build_signed_path("sign-me", f"{upstream}/html").replace("%2Fhtml", "%2Fpng")
+    assert client.get(other).status_code == 403
+
+
+def test_signed_url_expiry(make_client, upstream, allow_loopback):
+    from app.signing import compute_signature
+
+    client = make_client(SIGNING_KEY="sign-me")
+    url = f"{upstream}/png"
+    sig = compute_signature("sign-me", url, 1)  # expired in 1970
+    response = get_img(client, url, query={"sig": sig, "exp": "1"})
+    assert response.status_code == 403
+    assert response.json["error"] == "Signature expired"
+    # Tampering with exp invalidates the signature.
+    response = get_img(client, url, query={"sig": sig, "exp": "99999999999"})
+    assert response.json["error"] == "Invalid signature"
+
+
+def test_api_key_and_signing_can_coexist(make_client, upstream, allow_loopback):
+    from app.signing import build_signed_path
+
+    client = make_client(API_KEY="s3cret", SIGNING_KEY="sign-me")
+    url = f"{upstream}/png"
+    assert get_img(client, url, headers={"X-API-Key": "s3cret"}).status_code == 200
+    assert client.get(build_signed_path("sign-me", url)).status_code == 200
+
+
+def test_signing_cli(monkeypatch, capsys):
+    from app import signing
+
+    monkeypatch.setenv("SIGNING_KEY", "sign-me")
+    assert signing.main(["https://example.com/a.png"]) == 0
+    path = capsys.readouterr().out.strip()
+    assert path.startswith("/img?url=https%3A%2F%2Fexample.com%2Fa.png&sig=")
+
+    monkeypatch.delenv("SIGNING_KEY")
+    assert signing.main(["https://example.com/a.png"]) == 1
 
 
 def test_host_allow_list(make_client, upstream, allow_loopback):
@@ -147,3 +203,67 @@ def test_host_allow_list_applies_to_redirects(make_client, upstream, allow_loopb
     client = make_client(ALLOWED_HOSTS="127.0.0.1")
     url = f"{upstream}/redirect?to=https://example.com/a.png"
     assert get_img(client, url).status_code == 403
+
+
+def test_blocked_error_check_handles_string_reason():
+    """ssl.SSLError exposes ``reason`` as a str; this used to crash with 500."""
+    import ssl
+
+    import requests
+
+    from app.url_guard import is_blocked_address_error
+
+    tls_error = ssl.SSLCertVerificationError(1, "certificate verify failed")
+    tls_error.reason = "CERTIFICATE_VERIFY_FAILED"
+    wrapped = requests.exceptions.SSLError(tls_error)
+    assert is_blocked_address_error(wrapped) is False
+
+
+# --- HEAD -------------------------------------------------------------------
+
+
+def test_head_does_not_download_body(make_client, upstream, allow_loopback, monkeypatch):
+    import app.proxy_service as proxy_service
+
+    def fail(*args, **kwargs):
+        raise AssertionError("body must not be streamed for HEAD")
+
+    monkeypatch.setattr(proxy_service, "raw_stream", fail)
+    monkeypatch.setattr(proxy_service, "limited_chunks", fail)
+
+    response = make_client().head("/img", query_string={"url": f"{upstream}/png"})
+    assert response.status_code == 200
+    assert response.headers["Content-Type"] == "image/png"
+    assert response.headers["Content-Length"] == str(len(PNG_BODY))
+    assert response.data == b""
+
+
+def test_head_runs_content_checks(make_client, upstream, allow_loopback):
+    client = make_client()
+    assert client.head("/img", query_string={"url": f"{upstream}/svg"}).status_code == 415
+
+
+def test_head_on_miss_does_not_populate_cache(make_client, upstream, allow_loopback, tmp_path):
+    client = make_client(ENABLE_CACHE="true")
+    client.head("/img", query_string={"url": f"{upstream}/png"})
+    assert not (tmp_path / "cache").exists() or not list((tmp_path / "cache").glob("*.img"))
+
+
+def test_head_served_from_cache(make_client, upstream, allow_loopback):
+    client = make_client(ENABLE_CACHE="true")
+    get_img(client, f"{upstream}/png")
+    response = client.head("/img", query_string={"url": f"{upstream}/png"})
+    assert response.status_code == 200
+    assert response.headers["Content-Length"] == str(len(PNG_BODY))
+
+
+def test_conditional_request_on_streamed_response(make_client, upstream, allow_loopback):
+    """Upstream ETags are relayed when streaming; a matching If-None-Match
+    must yield 304 (this used to raise KeyError and return 500)."""
+    client = make_client()
+    url = f"{upstream}/png-etag"
+    assert get_img(client, url).headers["ETag"] == '"upstream-v1"'
+
+    response = get_img(client, url, headers={"If-None-Match": '"upstream-v1"'})
+    assert response.status_code == 304
+    assert response.data == b""

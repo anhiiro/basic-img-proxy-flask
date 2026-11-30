@@ -61,7 +61,7 @@ def test_failed_store_keeps_no_partial_file(tmp_path):
 
 def test_ttl_expiry(tmp_path):
     cache = ImageCache(str(tmp_path), ttl_seconds=1)
-    cache.store("u", "image/png", [b"data"])
+    cache.store("u", "image/png", [b"data"]).close()
     assert cache.get("u") is not None
     time.sleep(1.1)
     assert cache.get("u") is None
@@ -72,12 +72,12 @@ def test_lru_eviction(tmp_path):
     cache = ImageCache(str(tmp_path), max_bytes=entry_size * 3 + 100)
 
     for key in ("a", "b", "c"):
-        cache.store(key, "image/png", [b"x" * 1000])
+        cache.store(key, "image/png", [b"x" * 1000]).close()
         time.sleep(0.05)
 
     cache.get("a")  # mark "a" as recently used
     time.sleep(0.05)
-    cache.store("d", "image/png", [b"x" * 1000])
+    cache.store("d", "image/png", [b"x" * 1000]).close()
 
     # "b" is now the least recently used entry and must be the one evicted.
     survivors = {key for key in "abcd" if cache.get(key)}
@@ -91,5 +91,127 @@ def test_stale_temp_files_are_cleaned(tmp_path):
     old = time.time() - 7200
     os.utime(stale, (old, old))
 
-    cache.store("u", "image/png", [b"data"])
+    cache.store("u", "image/png", [b"data"]).close()
     assert not stale.exists()
+
+
+def test_body_matches_metadata_when_entry_is_replaced(tmp_path):
+    """The handle opened at lookup must keep serving the original body even if
+    another request replaces the entry before the body is streamed."""
+    cache = ImageCache(str(tmp_path))
+    cache.store("u", "image/png", [b"old-body"]).close()
+
+    entry = cache.open_entry("u")
+    # On POSIX this replaces the file; on Windows the replace is refused
+    # because the file is open and the existing entry is kept. Either way the
+    # open handle must still yield the original bytes.
+    cache.store("u", "image/png", [b"a-much-longer-new-body"]).close()
+
+    body = b"".join(cache.read_body(entry))
+    assert body == b"old-body"
+    assert entry.size == len(body)
+    assert entry.file is None  # handle released after streaming
+
+
+def test_get_does_not_leak_handles(tmp_path):
+    cache = ImageCache(str(tmp_path))
+    cache.store("u", "image/png", [b"data"]).close()
+    assert cache.get("u").file is None
+
+
+def test_cached_response_has_cache_headers(make_client, upstream, allow_loopback):
+    client = make_client(ENABLE_CACHE="true", CACHE_TTL="3600")
+    response = get_img(client, f"{upstream}/png")
+    max_age = int(response.headers["Cache-Control"].split("max-age=")[1])
+    assert response.headers["Cache-Control"].startswith("public")
+    assert 3590 <= max_age <= 3600
+    assert response.headers["ETag"]
+
+
+def test_conditional_request_returns_304(make_client, upstream, allow_loopback):
+    client = make_client(ENABLE_CACHE="true")
+    etag = get_img(client, f"{upstream}/png").headers["ETag"]
+
+    response = client.get(
+        "/img", query_string={"url": f"{upstream}/png"}, headers={"If-None-Match": etag}
+    )
+    assert response.status_code == 304
+    assert response.data == b""
+    assert response.headers["ETag"] == etag
+
+    stale = client.get(
+        "/img", query_string={"url": f"{upstream}/png"}, headers={"If-None-Match": '"other"'}
+    )
+    assert stale.status_code == 200
+
+
+def test_concurrent_misses_fetch_upstream_once(make_client, upstream, allow_loopback):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tests.conftest import UpstreamHandler
+
+    client = make_client(ENABLE_CACHE="true")
+    UpstreamHandler.hits.pop("/counted", None)
+
+    def fetch(_):
+        response = client.application.test_client().get(
+            "/img", query_string={"url": f"{upstream}/counted"}
+        )
+        return response.status_code, response.data
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(fetch, range(8)))
+
+    assert all(status == 200 and body == PNG_BODY for status, body in results)
+    assert UpstreamHandler.hits["/counted"] == 1
+
+
+def test_fill_lock_wait_timeout(tmp_path):
+    cache = ImageCache(str(tmp_path))
+    with cache.fill_lock("u", wait_seconds=1) as (acquired, waited):
+        assert acquired and not waited
+        started = time.monotonic()
+        with cache.fill_lock("u", wait_seconds=0.2) as (acquired2, waited2):
+            assert not acquired2 and waited2
+        assert 0.15 < time.monotonic() - started < 1
+    assert not list(tmp_path.glob("*.lock"))
+
+
+def test_stale_lock_takeover_is_not_undone_by_old_owner(tmp_path):
+    from contextlib import ExitStack
+
+    cache = ImageCache(str(tmp_path))
+    with ExitStack() as old_owner:
+        acquired, _ = old_owner.enter_context(cache.fill_lock("u", wait_seconds=0))
+        assert acquired
+
+        # A second worker judges the lock stale and takes it over.
+        with cache.fill_lock("u", wait_seconds=1, stale_seconds=0) as (acquired2, _):
+            assert acquired2
+            # The old owner finishing must not delete the new owner's lock.
+            old_owner.close()
+            assert len(list(tmp_path.glob("*.lock"))) == 1
+
+    assert not list(tmp_path.glob("*.lock"))
+
+
+def test_eviction_scans_are_throttled(tmp_path, monkeypatch):
+    cache = ImageCache(str(tmp_path), max_bytes=1_000_000)
+    scans = []
+    monkeypatch.setattr(cache, "evict", lambda keep=None: scans.append(keep))
+
+    # First store always scans; small writes afterwards do not.
+    for i in range(10):
+        cache.store(f"u{i}", "image/png", [b"x" * 100]).close()
+    assert len(scans) == 1
+
+    # Writing 2% of max_bytes triggers the next scan.
+    cache.store("big", "image/png", [b"x" * 20_000]).close()
+    assert len(scans) == 2
+
+    # So does the time interval.
+    import app.cache as cache_module
+
+    monkeypatch.setattr(cache_module, "EVICT_INTERVAL_SECONDS", 0)
+    cache.store("later", "image/png", [b"x"]).close()
+    assert len(scans) == 3

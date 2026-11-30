@@ -15,6 +15,8 @@ PNG_BODY = b"\x89PNG\r\n\x1a\n" + b"\x00" * 2000
 class UpstreamHandler(BaseHTTPRequestHandler):
     """Fake upstream server exposing one scenario per path."""
 
+    hits: dict = {}
+
     def log_message(self, *args):
         pass
 
@@ -36,6 +38,13 @@ class UpstreamHandler(BaseHTTPRequestHandler):
         if path == "/png":
             self._send(200, "image/png", PNG_BODY)
         elif path == "/png-html-ext.html":
+            self._send(200, "image/png", PNG_BODY)
+        elif path == "/png-etag":
+            self._send(200, "image/png", PNG_BODY, {"ETag": '"upstream-v1"'})
+        elif path == "/counted":
+            # Slow, counted endpoint used to test request deduplication.
+            UpstreamHandler.hits[path] = UpstreamHandler.hits.get(path, 0) + 1
+            time.sleep(0.3)
             self._send(200, "image/png", PNG_BODY)
         elif path == "/svg":
             self._send(200, "image/svg+xml", b"<svg><script>alert(1)</script></svg>")
@@ -84,6 +93,7 @@ def upstream():
     thread.start()
     yield f"http://127.0.0.1:{server.server_port}"
     server.shutdown()
+    server.server_close()
 
 
 @pytest.fixture
@@ -104,6 +114,8 @@ def make_client(monkeypatch, tmp_path):
         # Start from a clean environment so local settings never leak in.
         for key in (
             "API_KEY",
+            "SIGNING_KEY",
+            "DNS_TIMEOUT",
             "ALLOWED_HOSTS",
             "MAX_IMAGE_BYTES",
             "DOWNLOAD_DEADLINE",
