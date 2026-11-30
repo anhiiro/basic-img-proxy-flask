@@ -29,6 +29,8 @@ def create_app():
     app.config["PROXY_TIMEOUT"] = int(os.getenv("PROXY_TIMEOUT", "20"))
     app.config["ENABLE_CACHE"] = env_bool("ENABLE_CACHE", False)
     app.config["CACHE_DIR"] = os.getenv("CACHE_DIR", ".cache")
+    app.config["CACHE_TTL"] = int(os.getenv("CACHE_TTL", "86400"))
+    app.config["CACHE_MAX_BYTES"] = int(os.getenv("CACHE_MAX_BYTES", str(500 * 1024 * 1024)))
 
     # Only trust X-Forwarded-* headers when running behind a known number
     # of reverse proxies; otherwise clients could spoof their IP/host.
@@ -42,7 +44,13 @@ def create_app():
         )
 
     app.extensions["image_cache"] = (
-        ImageCache(app.config["CACHE_DIR"]) if app.config["ENABLE_CACHE"] else None
+        ImageCache(
+            app.config["CACHE_DIR"],
+            ttl_seconds=app.config["CACHE_TTL"],
+            max_bytes=app.config["CACHE_MAX_BYTES"],
+        )
+        if app.config["ENABLE_CACHE"]
+        else None
     )
 
     app.register_blueprint(bp)

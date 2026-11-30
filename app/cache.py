@@ -23,6 +23,8 @@ logger = logging.getLogger(__name__)
 
 ENTRY_SUFFIX = ".img"
 TMP_PREFIX = ".tmp-"
+# Temp files older than this were left behind by a crashed worker.
+STALE_TMP_SECONDS = 3600
 
 
 @dataclass
@@ -35,8 +37,15 @@ class CacheEntry:
 
 
 class ImageCache:
-    def __init__(self, cache_dir: str):
+    def __init__(self, cache_dir: str, ttl_seconds: int = 0, max_bytes: int = 0):
+        """
+        :param ttl_seconds: entries older than this are refetched (0 = never expire).
+        :param max_bytes: total cache size limit; least recently used entries
+            are evicted once it is exceeded (0 = unlimited).
+        """
         self.cache_dir = Path(cache_dir)
+        self.ttl_seconds = ttl_seconds
+        self.max_bytes = max_bytes
 
     def _entry_path(self, url: str) -> Path:
         digest = hashlib.sha256(url.encode("utf-8")).hexdigest()
@@ -56,6 +65,16 @@ class ImageCache:
             logger.warning("Dropping unreadable cache entry %s", path)
             self._remove(path)
             return None
+
+        if self.ttl_seconds and time.time() - meta["created_at"] > self.ttl_seconds:
+            self._remove(path)
+            return None
+
+        # Bump mtime so size-based eviction behaves like an LRU.
+        try:
+            os.utime(path)
+        except OSError:
+            pass
 
         return CacheEntry(
             path=path,
@@ -117,6 +136,9 @@ class ImageCache:
             self._remove(tmp_path)
             raise
 
+        if self.max_bytes:
+            self.evict(keep=final_path)
+
         return CacheEntry(
             path=final_path,
             content_type=content_type,
@@ -124,6 +146,37 @@ class ImageCache:
             body_offset=header_width,
             created_at=meta["created_at"],
         )
+
+    def evict(self, keep: Optional[Path] = None) -> None:
+        """Delete stale temp files and the least recently used entries
+        until the cache fits in ``max_bytes``."""
+        now = time.time()
+        entries = []
+        total = 0
+
+        for path in self.cache_dir.iterdir():
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+
+            if path.name.startswith(TMP_PREFIX):
+                if now - stat.st_mtime > STALE_TMP_SECONDS:
+                    self._remove(path)
+                continue
+
+            if path.suffix == ENTRY_SUFFIX:
+                entries.append((stat.st_mtime, stat.st_size, path))
+                total += stat.st_size
+
+        entries.sort()
+        for _, size, path in entries:
+            if total <= self.max_bytes:
+                break
+            if path == keep:
+                continue
+            self._remove(path)
+            total -= size
 
     @staticmethod
     def read_body(entry: CacheEntry, chunk_size: int = 64 * 1024) -> Iterator[bytes]:
