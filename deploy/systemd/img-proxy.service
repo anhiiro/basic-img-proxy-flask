@@ -1,0 +1,63 @@
+# systemd unit for img-proxy-flask (gunicorn behind nginx, no Docker).
+# See DEPLOY.md, section "systemd", for the install steps.
+
+[Unit]
+Description=img-proxy-flask image proxy (gunicorn)
+Documentation=https://github.com/anhiiro/img-proxy-flask/blob/master/DEPLOY.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=img-proxy
+Group=img-proxy
+WorkingDirectory=/opt/img-proxy-flask
+EnvironmentFile=/etc/img-proxy/img-proxy.env
+# systemd creates these, owned by User=, and they are the only writable
+# paths under ProtectSystem=strict: /var/cache/img-proxy, /run/img-proxy.
+CacheDirectory=img-proxy
+RuntimeDirectory=img-proxy
+ExecStart=/opt/img-proxy-flask/.venv/bin/gunicorn --control-socket /run/img-proxy/gunicorn.ctl
+ExecReload=/bin/kill -HUP $MAINPID
+# gunicorn's graceful_timeout is 30 s; give it a little more before SIGKILL.
+KillMode=mixed
+TimeoutStopSec=40
+Restart=on-failure
+RestartSec=2
+
+# --- Hardening (check with: systemd-analyze security img-proxy) ------------
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+UMask=0027
+
+# Optional defense in depth for SSRF at the kernel level, on top of the app's
+# own checks. Keep localhost allowed: nginx connects to gunicorn through it.
+# Do not enable if nginx reaches gunicorn over a private network.
+#IPAddressAllow=localhost
+#IPAddressDeny=10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 fc00::/7 fe80::/10
+
+[Install]
+WantedBy=multi-user.target
