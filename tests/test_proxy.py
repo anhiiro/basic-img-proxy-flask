@@ -1,0 +1,149 @@
+import pytest
+
+from tests.conftest import PNG_BODY
+
+
+def get_img(client, url, **kwargs):
+    return client.get("/img", query_string={"url": url, **kwargs.pop("query", {})}, **kwargs)
+
+
+# --- basics ---------------------------------------------------------------
+
+
+def test_health(make_client):
+    assert make_client().get("/health").json == {"status": "healthy"}
+
+
+def test_debug_is_off_by_default(make_client):
+    assert make_client().application.debug is False
+
+
+def test_missing_url(make_client):
+    assert make_client().get("/img").status_code == 400
+
+
+def test_proxies_png(make_client, upstream, allow_loopback):
+    response = get_img(make_client(), f"{upstream}/png")
+    assert response.status_code == 200
+    assert response.headers["Content-Type"] == "image/png"
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert "sandbox" in response.headers["Content-Security-Policy"]
+    assert response.data == PNG_BODY
+
+
+# --- SSRF -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1/a.png",
+        "http://localhost/a.png",
+        "http://10.0.0.1/a.png",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::1]/a.png",
+        "http://[::ffff:127.0.0.1]/a.png",
+    ],
+)
+def test_blocks_private_destinations(make_client, url):
+    response = get_img(make_client(), url)
+    assert response.status_code == 403
+
+
+@pytest.mark.parametrize("url", ["ftp://example.com/a.png", "not-a-url", "http:///a.png"])
+def test_rejects_invalid_urls(make_client, url):
+    assert get_img(make_client(), url).status_code == 400
+
+
+def test_rejects_credentials_in_url(make_client):
+    assert get_img(make_client(), "http://user:pass@example.com/a.png").status_code == 403
+
+
+def test_redirect_to_private_address_is_blocked(make_client, upstream, allow_loopback):
+    url = f"{upstream}/redirect?to=http://169.254.169.254/latest/meta-data/"
+    assert get_img(make_client(), url).status_code == 403
+
+
+def test_follows_safe_redirect(make_client, upstream, allow_loopback):
+    url = f"{upstream}/redirect?to=/png"
+    response = get_img(make_client(), url)
+    assert response.status_code == 200
+    assert response.data == PNG_BODY
+
+
+def test_redirect_loop_is_bounded(make_client, upstream, allow_loopback):
+    assert get_img(make_client(), f"{upstream}/loop").status_code == 502
+
+
+def test_socket_guard_blocks_unvalidated_connection(upstream):
+    """Simulates DNS rebinding: skip validate_url and connect directly."""
+    import requests
+
+    from app.url_guard import create_guarded_session, is_blocked_address_error
+
+    with pytest.raises(requests.RequestException) as exc_info:
+        create_guarded_session().get(f"{upstream}/png", timeout=5)
+    assert is_blocked_address_error(exc_info.value)
+
+
+# --- content checks -----------------------------------------------------------
+
+
+@pytest.mark.parametrize("path", ["/svg", "/html"])
+def test_rejects_non_raster_content(make_client, upstream, allow_loopback, path):
+    assert get_img(make_client(), f"{upstream}{path}").status_code == 415
+
+
+def test_does_not_relay_upstream_error_pages(make_client, upstream, allow_loopback):
+    response = get_img(make_client(), f"{upstream}/404")
+    assert response.status_code == 404
+    assert response.is_json
+    assert b"<h1>" not in response.data
+
+
+# --- limits -----------------------------------------------------------------
+
+
+def test_rejects_declared_oversized_image(make_client, upstream, allow_loopback):
+    client = make_client(MAX_IMAGE_BYTES=100)
+    assert get_img(client, f"{upstream}/png").status_code == 413
+
+
+def test_size_limit_enforced_while_caching(make_client, upstream, allow_loopback, tmp_path):
+    client = make_client(MAX_IMAGE_BYTES=1000, ENABLE_CACHE="true")
+    assert get_img(client, f"{upstream}/big-no-length").status_code == 413
+    assert not list((tmp_path / "cache").glob("*.img"))
+
+
+def test_size_limit_truncates_stream(make_client, upstream, allow_loopback):
+    client = make_client(MAX_IMAGE_BYTES=1000)
+    response = get_img(client, f"{upstream}/big-no-length")
+    assert len(response.data) <= 1000
+
+
+def test_total_deadline(make_client, upstream, allow_loopback):
+    client = make_client(DOWNLOAD_DEADLINE=0.5, ENABLE_CACHE="true")
+    assert get_img(client, f"{upstream}/slow").status_code == 504
+
+
+# --- access control ---------------------------------------------------------
+
+
+def test_api_key_required_when_configured(make_client, upstream, allow_loopback):
+    client = make_client(API_KEY="s3cret")
+    url = f"{upstream}/png"
+    assert get_img(client, url).status_code == 401
+    assert get_img(client, url, query={"key": "wrong"}).status_code == 401
+    assert get_img(client, url, headers={"X-API-Key": "s3cret"}).status_code == 200
+
+
+def test_host_allow_list(make_client, upstream, allow_loopback):
+    client = make_client(ALLOWED_HOSTS="127.0.0.1")
+    assert get_img(client, f"{upstream}/png").status_code == 200
+    assert get_img(client, "https://example.com/a.png").status_code == 403
+
+
+def test_host_allow_list_applies_to_redirects(make_client, upstream, allow_loopback):
+    client = make_client(ALLOWED_HOSTS="127.0.0.1")
+    url = f"{upstream}/redirect?to=https://example.com/a.png"
+    assert get_img(client, url).status_code == 403
