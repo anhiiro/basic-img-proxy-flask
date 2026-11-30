@@ -1,9 +1,19 @@
 import hashlib
 import mimetypes
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import requests
+
+from app.url_guard import (
+    UnsafeURLError,
+    create_guarded_session,
+    is_blocked_address_error,
+    validate_url,
+)
+
+MAX_REDIRECTS = 5
+REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 
 HOP_BY_HOP_HEADERS = {
     "connection",
@@ -27,14 +37,6 @@ PASSTHROUGH_RESPONSE_HEADERS = {
     "expires",
     "accept-ranges",
 }
-
-
-def is_valid_url(url: str) -> bool:
-    try:
-        parsed = urlparse(url)
-        return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
-    except Exception:
-        return False
 
 
 def build_request_headers(img_url: str) -> dict:
@@ -89,12 +91,36 @@ def raw_stream(upstream, chunk_size=8192):
         upstream.close()
 
 
+def open_upstream(session: requests.Session, url: str, timeout: int):
+    """GET the URL, following redirects manually.
+
+    Redirects are not delegated to requests so that every hop is validated
+    against the SSRF rules before any connection is made.
+    """
+    for _ in range(MAX_REDIRECTS + 1):
+        validate_url(url)
+        upstream = session.get(
+            url,
+            headers=build_request_headers(url),
+            stream=True,
+            timeout=timeout,
+            allow_redirects=False,
+        )
+
+        if upstream.status_code not in REDIRECT_STATUSES:
+            return upstream
+
+        location = upstream.headers.get("Location")
+        upstream.close()
+        if not location:
+            raise UnsafeURLError("Redirect without Location header", 502)
+        url = urljoin(url, location)
+
+    raise UnsafeURLError("Too many redirects", 502)
+
+
 def fetch_remote_image(url: str, timeout: int, enable_cache: bool, cache_dir: str):
-    if not is_valid_url(url):
-        return {
-            "error": {"error": "Invalid url"},
-            "status_code": 400,
-        }
+    session = create_guarded_session()
 
     try:
         cache_path = None
@@ -110,16 +136,7 @@ def fetch_remote_image(url: str, timeout: int, enable_cache: bool, cache_dir: st
                     "headers": [("Content-Type", guess_content_type(cache_path))],
                 }
 
-        headers = build_request_headers(url)
-
-        session = requests.Session()
-        upstream = session.get(
-            url,
-            headers=headers,
-            stream=True,
-            timeout=timeout,
-            allow_redirects=True,
-        )
+        upstream = open_upstream(session, url, timeout)
 
         content_type = upstream.headers.get("Content-Type", "")
         if upstream.status_code == 200 and not content_type.lower().startswith("image/"):
@@ -158,12 +175,25 @@ def fetch_remote_image(url: str, timeout: int, enable_cache: bool, cache_dir: st
             "headers": response_headers,
         }
 
+    except UnsafeURLError as exc:
+        session.close()
+        return {
+            "error": {"error": str(exc)},
+            "status_code": exc.status_code,
+        }
     except requests.exceptions.Timeout:
+        session.close()
         return {
             "error": {"error": "Upstream timeout"},
             "status_code": 504,
         }
     except requests.exceptions.RequestException as exc:
+        session.close()
+        if is_blocked_address_error(exc):
+            return {
+                "error": {"error": "Destination address is not allowed"},
+                "status_code": 403,
+            }
         return {
             "error": {
                 "error": "Upstream request failed",
