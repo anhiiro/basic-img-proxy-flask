@@ -30,8 +30,10 @@ def create_app():
     app.config["DNS_TIMEOUT"] = float(os.getenv("DNS_TIMEOUT", "5"))
     app.config["MAX_IMAGE_BYTES"] = int(os.getenv("MAX_IMAGE_BYTES", str(10 * 1024 * 1024)))
     app.config["DOWNLOAD_DEADLINE"] = float(os.getenv("DOWNLOAD_DEADLINE", "60"))
-    # Optional shared secret; when set, /img requires it (see routes.py).
+    # Optional access control for /img (see routes.check_access):
+    # API_KEY is sent as the X-API-Key header, SIGNING_KEY signs proxy URLs.
     app.config["API_KEY"] = os.getenv("API_KEY", "")
+    app.config["SIGNING_KEY"] = os.getenv("SIGNING_KEY", "")
     # Optional comma-separated host allow-list, e.g. "cdn.example.com,*.img.net".
     app.config["ALLOWED_HOSTS"] = [
         host.strip().lower()

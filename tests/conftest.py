@@ -105,6 +105,8 @@ def make_client(monkeypatch, tmp_path):
         # Start from a clean environment so local settings never leak in.
         for key in (
             "API_KEY",
+            "SIGNING_KEY",
+            "DNS_TIMEOUT",
             "ALLOWED_HOSTS",
             "MAX_IMAGE_BYTES",
             "DOWNLOAD_DEADLINE",

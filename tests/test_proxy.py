@@ -133,8 +133,64 @@ def test_api_key_required_when_configured(make_client, upstream, allow_loopback)
     client = make_client(API_KEY="s3cret")
     url = f"{upstream}/png"
     assert get_img(client, url).status_code == 401
-    assert get_img(client, url, query={"key": "wrong"}).status_code == 401
+    assert get_img(client, url, headers={"X-API-Key": "wrong"}).status_code == 401
     assert get_img(client, url, headers={"X-API-Key": "s3cret"}).status_code == 200
+
+
+def test_api_key_not_accepted_in_query(make_client, upstream, allow_loopback):
+    """Secrets in query strings leak into access logs."""
+    client = make_client(API_KEY="s3cret")
+    assert get_img(client, f"{upstream}/png", query={"key": "s3cret"}).status_code == 401
+
+
+def test_signed_url(make_client, upstream, allow_loopback):
+    from app.signing import build_signed_path
+
+    client = make_client(SIGNING_KEY="sign-me")
+    url = f"{upstream}/png"
+
+    assert client.get(build_signed_path("sign-me", url)).status_code == 200
+    assert client.get(build_signed_path("sign-me", url, ttl=60)).status_code == 200
+    assert get_img(client, url).status_code == 401
+    assert client.get(build_signed_path("wrong-key", url)).status_code == 403
+    # A signature is only valid for the URL it was made for.
+    other = build_signed_path("sign-me", f"{upstream}/html").replace("%2Fhtml", "%2Fpng")
+    assert client.get(other).status_code == 403
+
+
+def test_signed_url_expiry(make_client, upstream, allow_loopback):
+    from app.signing import compute_signature
+
+    client = make_client(SIGNING_KEY="sign-me")
+    url = f"{upstream}/png"
+    sig = compute_signature("sign-me", url, 1)  # expired in 1970
+    response = get_img(client, url, query={"sig": sig, "exp": "1"})
+    assert response.status_code == 403
+    assert response.json["error"] == "Signature expired"
+    # Tampering with exp invalidates the signature.
+    response = get_img(client, url, query={"sig": sig, "exp": "99999999999"})
+    assert response.json["error"] == "Invalid signature"
+
+
+def test_api_key_and_signing_can_coexist(make_client, upstream, allow_loopback):
+    from app.signing import build_signed_path
+
+    client = make_client(API_KEY="s3cret", SIGNING_KEY="sign-me")
+    url = f"{upstream}/png"
+    assert get_img(client, url, headers={"X-API-Key": "s3cret"}).status_code == 200
+    assert client.get(build_signed_path("sign-me", url)).status_code == 200
+
+
+def test_signing_cli(monkeypatch, capsys):
+    from app import signing
+
+    monkeypatch.setenv("SIGNING_KEY", "sign-me")
+    assert signing.main(["https://example.com/a.png"]) == 0
+    path = capsys.readouterr().out.strip()
+    assert path.startswith("/img?url=https%3A%2F%2Fexample.com%2Fa.png&sig=")
+
+    monkeypatch.delenv("SIGNING_KEY")
+    assert signing.main(["https://example.com/a.png"]) == 1
 
 
 def test_host_allow_list(make_client, upstream, allow_loopback):

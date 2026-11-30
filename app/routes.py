@@ -3,6 +3,7 @@ import hmac
 from flask import Blueprint, current_app, jsonify, request, Response
 
 from app.proxy_service import fetch_remote_image
+from app.signing import SignatureError, verify_signature
 
 bp = Blueprint("main", __name__)
 
@@ -34,21 +35,45 @@ def health():
     return {"status": "healthy"}
 
 
-def is_authorized() -> bool:
-    expected = current_app.config["API_KEY"]
-    if not expected:
-        return True
-    provided = request.headers.get("X-API-Key") or request.args.get("key", "")
+def check_access(url: str):
+    """Return an error response, or None when the request is allowed.
+
+    - No ``API_KEY`` and no ``SIGNING_KEY``: open access.
+    - ``X-API-Key`` header (server-to-server). The key is deliberately not
+      accepted in the query string, where it would leak into access logs.
+    - ``sig`` (+ optional ``exp``) query params signed with ``SIGNING_KEY``,
+      for URLs embedded in pages, e.g. ``<img src>``.
+    """
+    api_key = current_app.config["API_KEY"]
+    signing_key = current_app.config["SIGNING_KEY"]
+    if not api_key and not signing_key:
+        return None
+
+    provided_key = request.headers.get("X-API-Key", "")
     # Constant-time comparison to avoid leaking the key through timing.
-    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+    if api_key and provided_key and hmac.compare_digest(
+        provided_key.encode("utf-8"), api_key.encode("utf-8")
+    ):
+        return None
+
+    sig = request.args.get("sig", "")
+    if signing_key and sig:
+        try:
+            verify_signature(signing_key, url, sig, request.args.get("exp"))
+        except SignatureError as exc:
+            return jsonify({"error": str(exc)}), 403
+        return None
+
+    return jsonify({"error": "Unauthorized"}), 401
 
 
 @bp.get("/img")
 def proxy_image():
-    if not is_authorized():
-        return jsonify({"error": "Unauthorized"}), 401
-
     url = request.args.get("url", "").strip()
+
+    denied = check_access(url)
+    if denied is not None:
+        return denied
 
     if not url:
         return jsonify({"error": "Missing query param: url"}), 400
