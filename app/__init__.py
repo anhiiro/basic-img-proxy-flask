@@ -4,6 +4,7 @@ from dotenv import load_dotenv
 from flask import Flask
 from werkzeug.middleware.proxy_fix import ProxyFix
 
+from app.cache import ImageCache
 from app.routes import bp
 
 load_dotenv()
@@ -39,6 +40,10 @@ def create_app():
             x_proto=trusted_proxies,
             x_host=trusted_proxies,
         )
+
+    app.extensions["image_cache"] = (
+        ImageCache(app.config["CACHE_DIR"]) if app.config["ENABLE_CACHE"] else None
+    )
 
     app.register_blueprint(bp)
 

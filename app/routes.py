@@ -42,8 +42,7 @@ def proxy_image():
     result = fetch_remote_image(
         url=url,
         timeout=current_app.config["PROXY_TIMEOUT"],
-        enable_cache=current_app.config["ENABLE_CACHE"],
-        cache_dir=current_app.config["CACHE_DIR"],
+        cache=current_app.extensions.get("image_cache"),
     )
 
     if "error" in result:
