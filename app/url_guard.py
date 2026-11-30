@@ -29,6 +29,8 @@ from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 
 ALLOWED_SCHEMES = {"http", "https"}
 DEFAULT_DNS_TIMEOUT = 5.0
+# RFC 6052 well-known NAT64 prefix.
+NAT64_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
 
 # A lookup that times out keeps its worker thread busy until the OS resolver
 # gives up, so the pool is bounded to cap the number of such threads.
@@ -54,9 +56,21 @@ def is_public_address(ip: str) -> bool:
     except ValueError:
         return False
 
-    # Unwrap IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1).
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
-        addr = addr.ipv4_mapped
+    if isinstance(addr, ipaddress.IPv6Address):
+        # Teredo tunnels to an obfuscated client address that cannot be
+        # validated, so it is never allowed.
+        if addr.teredo:
+            return False
+
+        # IPv6 forms that embed an IPv4 address are judged by that address:
+        # IPv4-mapped (::ffff:a.b.c.d), 6to4 (2002:AABB:CCDD::) and NAT64
+        # (64:ff9b::a.b.c.d). Python reports the NAT64 prefix as global, but
+        # on a network with a NAT64 gateway 64:ff9b::7f00:1 reaches 127.0.0.1.
+        embedded = addr.ipv4_mapped or addr.sixtofour
+        if embedded is None and addr in NAT64_PREFIX:
+            embedded = ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
+        if embedded is not None:
+            addr = embedded
 
     return addr.is_global and not addr.is_multicast
 

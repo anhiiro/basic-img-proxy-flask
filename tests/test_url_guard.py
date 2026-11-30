@@ -62,3 +62,24 @@ def test_unvalidated_host_is_refused(upstream):
         session.get(f"{upstream}/png", timeout=5)
     session.close()
     assert url_guard.is_blocked_address_error(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "ip, expected",
+    [
+        ("8.8.8.8", True),
+        ("2606:4700:4700::1111", True),
+        ("127.0.0.1", False),
+        ("::ffff:10.0.0.1", False),
+        ("64:ff9b::7f00:1", False),  # NAT64 -> 127.0.0.1
+        ("64:ff9b::a9fe:a9fe", False),  # NAT64 -> 169.254.169.254
+        ("64:ff9b::808:808", True),  # NAT64 -> 8.8.8.8
+        ("64:ff9b:1::1", False),  # local-use NAT64 prefix
+        ("2002:7f00:1::", False),  # 6to4 -> 127.0.0.1
+        ("2002:a00:1::", False),  # 6to4 -> 10.0.0.1
+        ("2001:0:4136:e378:8000:63bf:3fff:fdd2", False),  # Teredo
+        ("not-an-ip", False),
+    ],
+)
+def test_is_public_address(ip, expected):
+    assert url_guard.is_public_address(ip) is expected
