@@ -227,7 +227,29 @@ def fetch_remote_image(
         if entry is not None:
             return cached_result(cache, entry, head_only)
 
-    deadline = time.monotonic() + (deadline_seconds or timeout * 3)
+    deadline_seconds = deadline_seconds or timeout * 3
+    deadline = time.monotonic() + deadline_seconds
+    fetch_args = (url, timeout, cache, max_bytes, deadline, allowed_hosts, dns_timeout, head_only)
+
+    if cache is None or head_only:
+        return _fetch_upstream(*fetch_args)
+
+    # Deduplicate concurrent misses: the lock holder downloads, the others
+    # wait and then serve what it stored.
+    with cache.fill_lock(url, wait_seconds=deadline_seconds, stale_seconds=deadline_seconds * 2) as (
+        acquired,
+        waited,
+    ):
+        if waited:
+            entry = cache.open_entry(url)
+            if entry is not None:
+                return cached_result(cache, entry)
+        if not acquired:
+            logger.info("Cache lock wait timed out for %s; fetching anyway", url)
+        return _fetch_upstream(*fetch_args)
+
+
+def _fetch_upstream(url, timeout, cache, max_bytes, deadline, allowed_hosts, dns_timeout, head_only):
     session = create_guarded_session()
     upstream = None
     handed_off = False

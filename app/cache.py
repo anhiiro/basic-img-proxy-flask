@@ -15,6 +15,8 @@ import logging
 import os
 import tempfile
 import time
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Iterable, Iterator, Optional
@@ -22,6 +24,8 @@ from typing import BinaryIO, Iterable, Iterator, Optional
 logger = logging.getLogger(__name__)
 
 ENTRY_SUFFIX = ".img"
+LOCK_SUFFIX = ".lock"
+LOCK_POLL_SECONDS = 0.05
 TMP_PREFIX = ".tmp-"
 # Temp files older than this were left behind by a crashed worker.
 STALE_TMP_SECONDS = 3600
@@ -68,6 +72,77 @@ class ImageCache:
         # The URL's own extension is intentionally not reused: it is
         # attacker-controlled and must never influence the content type.
         return self.cache_dir / f"{digest}{ENTRY_SUFFIX}"
+
+    @contextmanager
+    def fill_lock(self, url: str, wait_seconds: float, stale_seconds: float = 300):
+        """Single-flight guard for filling one cache entry.
+
+        Only the holder downloads the URL; concurrent requests for the same
+        URL wait and then read the entry it stored instead of hitting the
+        upstream again. The lock is a file created with O_EXCL, so it works
+        across processes (e.g. several gunicorn workers) on POSIX and
+        Windows alike.
+
+        Yields ``(acquired, waited)``. If the lock cannot be taken within
+        ``wait_seconds`` the caller proceeds without it (``acquired`` is
+        False), trading deduplication for availability. A lock older than
+        ``stale_seconds`` is assumed to belong to a crashed worker.
+        """
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = self._entry_path(url).with_suffix(LOCK_SUFFIX)
+        # Unique owner token: a worker whose lock was taken over as stale
+        # must not delete the new owner's lock when it finally finishes.
+        token = f"{os.getpid()}-{uuid.uuid4().hex}".encode("ascii")
+        give_up_at = time.monotonic() + wait_seconds
+        waited = False
+        acquired = False
+
+        while True:
+            try:
+                fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except OSError:
+                # FileExistsError, or Windows "access denied" while the lock
+                # file is being deleted by another worker.
+                pass
+            else:
+                # Close right away: the lock is the file's existence, and an
+                # open handle would stop Windows from deleting a stale lock.
+                with os.fdopen(fd, "wb") as f:
+                    f.write(token)
+                acquired = True
+                break
+
+            if self._is_stale(lock_path, stale_seconds):
+                logger.warning("Removing stale cache lock %s", lock_path)
+                self._remove(lock_path)
+                if not lock_path.exists():
+                    continue
+
+            if time.monotonic() >= give_up_at:
+                break
+            waited = True
+            time.sleep(LOCK_POLL_SECONDS)
+
+        try:
+            yield acquired, waited
+        finally:
+            if acquired:
+                self._release_lock(lock_path, token)
+
+    @staticmethod
+    def _is_stale(lock_path: Path, stale_seconds: float) -> bool:
+        try:
+            return time.time() - lock_path.stat().st_mtime > stale_seconds
+        except OSError:
+            return False
+
+    def _release_lock(self, lock_path: Path, token: bytes) -> None:
+        try:
+            if lock_path.read_bytes() != token:
+                return  # taken over by another worker after being judged stale
+        except OSError:
+            return
+        self._remove(lock_path)
 
     def get(self, url: str) -> Optional[CacheEntry]:
         """Return the entry's metadata only (no open file handle)."""
@@ -193,7 +268,7 @@ class ImageCache:
             except OSError:
                 continue
 
-            if path.name.startswith(TMP_PREFIX):
+            if path.name.startswith(TMP_PREFIX) or path.suffix == LOCK_SUFFIX:
                 if now - stat.st_mtime > STALE_TMP_SECONDS:
                     self._remove(path)
                 continue
