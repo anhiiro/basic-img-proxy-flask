@@ -5,6 +5,7 @@ from urllib.parse import urljoin, urlparse
 import requests
 
 from app.cache import ImageCache
+from app.http_cache import upstream_cache_policy
 from app.image_sniff import peek, resolve_content_type, sniff_image_type
 from app.url_guard import (
     UnsafeURLError,
@@ -173,7 +174,9 @@ def cached_result(cache: ImageCache, entry, head_only: bool = False) -> dict:
         entry.close()
 
     # Let clients cache the image for as long as our own copy stays valid.
-    if cache.ttl_seconds:
+    if entry.expires_at is not None:
+        max_age = max(0, int(entry.expires_at - time.time()))
+    elif cache.ttl_seconds:
         max_age = max(0, int(cache.ttl_seconds - (time.time() - entry.created_at)))
     else:
         max_age = DEFAULT_CLIENT_MAX_AGE
@@ -314,9 +317,14 @@ def _fetch_upstream(
             logger.info("Upstream declared %s but sent %s: %s", content_type, detected, url)
         content_type = resolve_content_type(content_type, detected)
 
-        if cache is not None:
+        policy = upstream_cache_policy(upstream.headers, time.time())
+        if cache is not None and not policy.cacheable:
+            # no-store / private / no-cache / already expired: serve the image
+            # but keep no copy. The upstream Cache-Control is passed through.
+            logger.info("Not caching %s: upstream forbids it", url)
+        elif cache is not None:
             # A failed write never leaves a partial entry behind.
-            entry = cache.store(url, content_type, chunks)
+            entry = cache.store(url, content_type, chunks, ttl=policy.ttl)
             return cached_result(cache, entry)
 
         handed_off = True

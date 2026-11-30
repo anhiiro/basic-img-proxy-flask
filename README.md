@@ -115,6 +115,11 @@ All settings are environment variables (a `.env` file is loaded automatically).
   `HEAD` requests do not download the body, so they only check headers. Upstream error pages are never
   relayed. Responses carry `X-Content-Type-Options: nosniff` and a sandboxing
   `Content-Security-Policy`.
+- **Upstream cache headers**: images marked `no-store`, `private` or
+  `no-cache` (or already expired) are served but never stored. Otherwise an
+  entry lives for the shorter of `CACHE_TTL` and the upstream lifetime
+  (`s-maxage`, then `max-age`, then `Expires`), and clients get a matching
+  `max-age`.
 - **Cache**: each entry is one file (metadata + body) published atomically,
   streamed from the handle opened at lookup so it stays consistent even if
   evicted mid-response. Concurrent misses for the same URL are deduplicated
