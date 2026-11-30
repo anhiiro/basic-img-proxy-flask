@@ -29,6 +29,14 @@ def create_app():
     app.config["PROXY_TIMEOUT"] = int(os.getenv("PROXY_TIMEOUT", "20"))
     app.config["MAX_IMAGE_BYTES"] = int(os.getenv("MAX_IMAGE_BYTES", str(10 * 1024 * 1024)))
     app.config["DOWNLOAD_DEADLINE"] = float(os.getenv("DOWNLOAD_DEADLINE", "60"))
+    # Optional shared secret; when set, /img requires it (see routes.py).
+    app.config["API_KEY"] = os.getenv("API_KEY", "")
+    # Optional comma-separated host allow-list, e.g. "cdn.example.com,*.img.net".
+    app.config["ALLOWED_HOSTS"] = [
+        host.strip().lower()
+        for host in os.getenv("ALLOWED_HOSTS", "").split(",")
+        if host.strip()
+    ]
     app.config["ENABLE_CACHE"] = env_bool("ENABLE_CACHE", False)
     app.config["CACHE_DIR"] = os.getenv("CACHE_DIR", ".cache")
     app.config["CACHE_TTL"] = int(os.getenv("CACHE_TTL", "86400"))

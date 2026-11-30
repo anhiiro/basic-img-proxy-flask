@@ -10,6 +10,7 @@ from app.url_guard import (
     UnsafeURLError,
     create_guarded_session,
     is_blocked_address_error,
+    is_host_allowed,
     validate_url,
 )
 
@@ -123,7 +124,9 @@ def raw_stream(upstream, session, max_bytes: int, deadline: float):
         session.close()
 
 
-def open_upstream(session: requests.Session, url: str, timeout: int, deadline: float):
+def open_upstream(
+    session: requests.Session, url: str, timeout: int, deadline: float, allowed_hosts=()
+):
     """GET the URL, following redirects manually.
 
     Redirects are not delegated to requests so that every hop is validated
@@ -132,7 +135,7 @@ def open_upstream(session: requests.Session, url: str, timeout: int, deadline: f
     for _ in range(MAX_REDIRECTS + 1):
         if time.monotonic() > deadline:
             raise DeadlineExceededError()
-        validate_url(url)
+        validate_url(url, allowed_hosts)
         upstream = session.get(
             url,
             headers=build_request_headers(url),
@@ -170,13 +173,24 @@ def fetch_remote_image(
     cache: Optional[ImageCache] = None,
     max_bytes: int = 0,
     deadline_seconds: float = 0,
+    allowed_hosts=(),
 ):
     """Fetch ``url`` and return either a body result or an error result.
 
     :param timeout: per-connect / per-read socket timeout in seconds.
     :param max_bytes: maximum image size (0 = unlimited).
     :param deadline_seconds: maximum total download time (0 = 3x timeout).
+    :param allowed_hosts: optional host allow-list, applied to every redirect hop.
     """
+    # Check the allow-list before the cache so that tightening it also
+    # stops serving entries cached for hosts that are no longer allowed.
+    try:
+        parsed_host = urlparse(url).hostname or ""
+    except ValueError:
+        parsed_host = ""
+    if not is_host_allowed(parsed_host, allowed_hosts):
+        return error_result(403, "Host is not in the allow-list")
+
     if cache is not None:
         entry = cache.get(url)
         if entry is not None:
@@ -188,7 +202,7 @@ def fetch_remote_image(
     handed_off = False
 
     try:
-        upstream = open_upstream(session, url, timeout, deadline)
+        upstream = open_upstream(session, url, timeout, deadline, allowed_hosts)
 
         # Never relay upstream error pages: their body and content type are
         # attacker-controlled (e.g. an HTML page served from our origin).

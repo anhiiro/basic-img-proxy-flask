@@ -49,6 +49,24 @@ def is_public_address(ip: str) -> bool:
     return addr.is_global and not addr.is_multicast
 
 
+def is_host_allowed(host: str, allowed_hosts) -> bool:
+    """Match ``host`` against an allow-list.
+
+    An empty allow-list allows every host. Entries are exact hostnames, or
+    "*.example.com" to allow every subdomain of example.com.
+    """
+    if not allowed_hosts:
+        return True
+    host = host.lower().rstrip(".")
+    for pattern in allowed_hosts:
+        if pattern.startswith("*."):
+            if host.endswith(pattern[1:]):
+                return True
+        elif host == pattern:
+            return True
+    return False
+
+
 def resolve_host(host: str, port: int) -> list:
     try:
         infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
@@ -57,7 +75,7 @@ def resolve_host(host: str, port: int) -> list:
     return sorted({info[4][0] for info in infos})
 
 
-def validate_url(url: str) -> None:
+def validate_url(url: str, allowed_hosts=()) -> None:
     """Raise UnsafeURLError unless the URL is safe to fetch."""
     try:
         parsed = urlparse(url)
@@ -70,6 +88,9 @@ def validate_url(url: str) -> None:
 
     if parsed.username or parsed.password:
         raise UnsafeURLError("Credentials in url are not allowed")
+
+    if not is_host_allowed(parsed.hostname, allowed_hosts):
+        raise UnsafeURLError("Host is not in the allow-list")
 
     port = port or (443 if parsed.scheme == "https" else 80)
     addresses = resolve_host(parsed.hostname, port)
