@@ -5,6 +5,7 @@ from urllib.parse import urljoin, urlparse
 import requests
 
 from app.cache import ImageCache
+from app.image_sniff import peek, resolve_content_type, sniff_image_type
 from app.url_guard import (
     UnsafeURLError,
     create_guarded_session,
@@ -36,9 +37,11 @@ CHUNK_SIZE = 64 * 1024
 # Browser cache lifetime for cached images when the cache has no TTL.
 DEFAULT_CLIENT_MAX_AGE = 86400
 
+# The body is relayed decoded (see stream_body), so Content-Encoding is never
+# passed through, and Content-Length only when the upstream body was not
+# encoded.
 PASSTHROUGH_RESPONSE_HEADERS = {
     "content-length",
-    "content-encoding",
     "cache-control",
     "etag",
     "last-modified",
@@ -94,10 +97,12 @@ def build_request_headers(img_url: str) -> dict:
 
 
 def filter_response_headers(upstream_headers) -> list:
+    encoded = upstream_headers.get("Content-Encoding", "identity").lower() != "identity"
     return [
         (key, value)
         for key, value in upstream_headers.items()
         if key.lower() in PASSTHROUGH_RESPONSE_HEADERS
+        and not (encoded and key.lower() == "content-length")
     ]
 
 
@@ -110,12 +115,11 @@ def error_result(status_code: int, message: str, **extra) -> dict:
     return {"error": {"error": message, **extra}, "status_code": status_code}
 
 
-def raw_stream(upstream, session, max_bytes: int, deadline: float):
-    """Relay the upstream body as-is, then release the connection."""
+def stream_body(chunks, upstream, session):
+    """Relay the (already size/deadline limited) body, then release the
+    connection."""
     try:
-        yield from limited_chunks(
-            upstream.raw.stream(CHUNK_SIZE, decode_content=False), max_bytes, deadline
-        )
+        yield from chunks
     except Exception:
         # Headers are already sent, so the status cannot change any more;
         # the client simply receives a truncated body.
@@ -294,19 +298,29 @@ def _fetch_upstream(
                 "close": lambda: None,
             }
 
-        if cache is not None:
-            # iter_content wraps mid-stream failures into requests exceptions,
-            # which are handled below; a failed write never leaves a partial
-            # entry behind.
-            entry = cache.store(
-                url,
-                content_type,
-                limited_chunks(upstream.iter_content(CHUNK_SIZE), max_bytes, deadline),
+        # iter_content decodes any Content-Encoding and wraps mid-stream
+        # failures into requests exceptions, which are handled below.
+        chunks = limited_chunks(upstream.iter_content(CHUNK_SIZE), max_bytes, deadline)
+
+        # The header is attacker-controlled: verify the actual bytes before
+        # anything is sent or cached, and label the response by what it is.
+        head, chunks = peek(chunks)
+        detected = sniff_image_type(head)
+        if detected is None:
+            return error_result(
+                415, "Response body is not a supported image", content_type=content_type
             )
+        if detected != content_type:
+            logger.info("Upstream declared %s but sent %s: %s", content_type, detected, url)
+        content_type = resolve_content_type(content_type, detected)
+
+        if cache is not None:
+            # A failed write never leaves a partial entry behind.
+            entry = cache.store(url, content_type, chunks)
             return cached_result(cache, entry)
 
         handed_off = True
-        body = raw_stream(upstream, session, max_bytes, deadline)
+        body = stream_body(chunks, upstream, session)
 
         def close_stream(upstream=upstream):
             # Closing a generator that never started skips its ``finally``,

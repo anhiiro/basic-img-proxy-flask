@@ -228,7 +228,7 @@ def test_head_does_not_download_body(make_client, upstream, allow_loopback, monk
     def fail(*args, **kwargs):
         raise AssertionError("body must not be streamed for HEAD")
 
-    monkeypatch.setattr(proxy_service, "raw_stream", fail)
+    monkeypatch.setattr(proxy_service, "stream_body", fail)
     monkeypatch.setattr(proxy_service, "limited_chunks", fail)
 
     response = make_client().head("/img", query_string={"url": f"{upstream}/png"})
@@ -267,3 +267,37 @@ def test_conditional_request_on_streamed_response(make_client, upstream, allow_l
     response = get_img(client, url, headers={"If-None-Match": '"upstream-v1"'})
     assert response.status_code == 304
     assert response.data == b""
+
+
+# --- image signature --------------------------------------------------------
+
+
+@pytest.mark.parametrize("enable_cache", ["false", "true"])
+def test_rejects_body_that_is_not_an_image(make_client, upstream, allow_loopback, enable_cache):
+    client = make_client(ENABLE_CACHE=enable_cache)
+    response = get_img(client, f"{upstream}/html-as-png")
+    assert response.status_code == 415
+    assert b"<script>" not in response.data
+
+
+@pytest.mark.parametrize("enable_cache", ["false", "true"])
+def test_serves_detected_type_when_header_lies(make_client, upstream, allow_loopback, enable_cache):
+    from tests.conftest import JPEG_BODY
+
+    client = make_client(ENABLE_CACHE=enable_cache)
+    response = get_img(client, f"{upstream}/jpeg-as-png")
+    assert response.status_code == 200
+    assert response.headers["Content-Type"] == "image/jpeg"
+    assert response.data == JPEG_BODY
+
+
+def test_keeps_compatible_declared_type(make_client, upstream, allow_loopback):
+    response = get_img(make_client(), f"{upstream}/apng")
+    assert response.headers["Content-Type"] == "image/apng"
+
+
+def test_streamed_gzip_body_is_decoded(make_client, upstream, allow_loopback):
+    response = get_img(make_client(), f"{upstream}/gzip")
+    assert response.status_code == 200
+    assert response.data == PNG_BODY
+    assert "Content-Encoding" not in response.headers
