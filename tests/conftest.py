@@ -10,7 +10,9 @@ import pytest
 import app.url_guard as url_guard
 from app import create_app
 
-PNG_BODY = b"\x89PNG\r\n\x1a\n" + b"\x00" * 2000
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+PNG_BODY = PNG_MAGIC + b"\x00" * 2000
+JPEG_BODY = b"\xff\xd8\xff\xe0" + b"\x00" * 500
 
 
 class UpstreamHandler(BaseHTTPRequestHandler):
@@ -45,6 +47,13 @@ class UpstreamHandler(BaseHTTPRequestHandler):
             UpstreamHandler.hits[path] = UpstreamHandler.hits.get(path, 0) + 1
             time.sleep(0.3)
             self._send(200, "image/png", PNG_BODY)
+        elif path == "/html-as-png":
+            # Lies about its type: the body is HTML.
+            self._send(200, "image/png", b"<html><script>alert(1)</script></html>")
+        elif path == "/jpeg-as-png":
+            self._send(200, "image/png", JPEG_BODY)
+        elif path == "/apng":
+            self._send(200, "image/apng", PNG_BODY)
         elif path == "/svg":
             self._send(200, "image/svg+xml", b"<svg><script>alert(1)</script></svg>")
         elif path == "/html":
@@ -66,12 +75,13 @@ class UpstreamHandler(BaseHTTPRequestHandler):
             self._send(200, "image/png", gzip.compress(PNG_BODY), {"Content-Encoding": "gzip"})
         elif path == "/big-no-length":
             # No Content-Length: the size limit must be enforced while streaming.
-            self._send(200, "image/png", b"\x00" * 50_000, length=False)
+            self._send(200, "image/png", PNG_MAGIC + b"\x00" * 50_000, length=False)
             self.close_connection = True
         elif path == "/slow":
             self.send_response(200)
             self.send_header("Content-Type", "image/png")
             self.end_headers()
+            self.wfile.write(PNG_MAGIC)
             for _ in range(20):
                 self.wfile.write(b"\x00" * 10)
                 self.wfile.flush()
@@ -79,7 +89,7 @@ class UpstreamHandler(BaseHTTPRequestHandler):
             self.close_connection = True
         elif path == "/truncated":
             # Announces 10 kB but only sends 100 bytes, then closes.
-            self._send(200, "image/png", b"\x00" * 100, length=10_000)
+            self._send(200, "image/png", PNG_MAGIC + b"\x00" * 100, length=10_000)
             self.close_connection = True
         else:
             self._send(404, "text/plain", b"unknown")

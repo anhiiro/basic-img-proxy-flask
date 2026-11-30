@@ -108,7 +108,11 @@ All settings are environment variables (a `.env` file is loaded automatically).
   manually (max 5) with every hop re-validated. Environment proxy settings
   are ignored.
 - **Content restrictions**: only raster image types are served (SVG is
-  rejected because it can carry scripts). Upstream error pages are never
+  rejected because it can carry scripts). The first bytes of every body are
+  checked against known image signatures (PNG, JPEG, GIF, WebP, AVIF, BMP,
+  TIFF, ICO): a body that is not a real image is rejected with 415, and when
+  the upstream `Content-Type` is wrong the detected type is served instead.
+  `HEAD` requests do not download the body, so they only check headers. Upstream error pages are never
   relayed. Responses carry `X-Content-Type-Options: nosniff` and a sandboxing
   `Content-Security-Policy`.
 - **Cache**: each entry is one file (metadata + body) published atomically,
