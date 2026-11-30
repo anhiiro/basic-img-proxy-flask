@@ -1,0 +1,13 @@
+# Only app/, gunicorn.conf.py and requirements.txt are needed in the image.
+.git
+.github
+.venv
+.cache
+.pytest_cache
+.ruff_cache
+**/__pycache__
+**/*.pyc
+.env
+tests
+deploy
+*.md
