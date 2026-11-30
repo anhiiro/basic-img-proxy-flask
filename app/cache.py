@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 ENTRY_SUFFIX = ".img"
 LOCK_SUFFIX = ".lock"
+FAILURE_SUFFIX = ".err"
 LOCK_POLL_SECONDS = 0.05
 EVICT_WRITE_FRACTION = 0.02
 EVICT_INTERVAL_SECONDS = 60
@@ -64,15 +65,25 @@ class CacheEntry:
 
 
 class ImageCache:
-    def __init__(self, cache_dir: str, ttl_seconds: int = 0, max_bytes: int = 0):
+    def __init__(
+        self,
+        cache_dir: str,
+        ttl_seconds: int = 0,
+        max_bytes: int = 0,
+        negative_ttl_seconds: int = 0,
+    ):
         """
         :param ttl_seconds: entries older than this are refetched (0 = never expire).
         :param max_bytes: total cache size limit; least recently used entries
             are evicted once it is exceeded (0 = unlimited).
+        :param negative_ttl_seconds: how long an upstream failure is remembered
+            so that a broken URL does not hit the upstream on every request
+            (0 = disabled).
         """
         self.cache_dir = Path(cache_dir)
         self.ttl_seconds = ttl_seconds
         self.max_bytes = max_bytes
+        self.negative_ttl_seconds = negative_ttl_seconds
 
         # Eviction scans the whole directory, so it is throttled: a scan runs
         # only after EVICT_WRITE_FRACTION of max_bytes has been written by
@@ -87,6 +98,59 @@ class ImageCache:
         # The URL's own extension is intentionally not reused: it is
         # attacker-controlled and must never influence the content type.
         return self.cache_dir / f"{digest}{ENTRY_SUFFIX}"
+
+    # --- negative cache ---------------------------------------------------
+
+    def store_failure(self, url: str, status_code: int, error: dict) -> None:
+        """Remember an upstream failure for ``negative_ttl_seconds``.
+
+        Stored as a small JSON file next to the entry and published with an
+        atomic replace, so every worker process sees it.
+        """
+        if not self.negative_ttl_seconds:
+            return
+        record = {
+            "status_code": status_code,
+            "error": error,
+            "expires_at": time.time() + self.negative_ttl_seconds,
+        }
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=TMP_PREFIX, dir=self.cache_dir)
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(record, f)
+            os.replace(tmp_path, self._failure_path(url))
+        except OSError:
+            # Best effort: failing to remember a failure must not fail the
+            # request (e.g. Windows refusing to replace a file being read).
+            self._remove(tmp_path)
+            logger.warning("Could not store negative cache entry for %s", url)
+
+    def get_failure(self, url: str) -> tuple[int, dict] | None:
+        """Return ``(status_code, error)`` for a remembered failure, if fresh."""
+        if not self.negative_ttl_seconds:
+            return None
+        path = self._failure_path(url)
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            status_code, error = int(record["status_code"]), record["error"]
+            expires_at = float(record["expires_at"])
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, KeyError, TypeError):
+            self._remove(path)
+            return None
+        if time.time() > expires_at:
+            self._remove(path)
+            return None
+        return status_code, error
+
+    def clear_failure(self, url: str) -> None:
+        self._remove(self._failure_path(url))
+
+    def _failure_path(self, url: str) -> Path:
+        return self._entry_path(url).with_suffix(FAILURE_SUFFIX)
 
     @contextmanager
     def fill_lock(self, url: str, wait_seconds: float, stale_seconds: float = 300):
@@ -320,6 +384,12 @@ class ImageCache:
 
             if path.name.startswith(TMP_PREFIX) or path.suffix == LOCK_SUFFIX:
                 if now - stat.st_mtime > STALE_TMP_SECONDS:
+                    self._remove(path)
+                continue
+
+            if path.suffix == FAILURE_SUFFIX:
+                # Failure records are tiny; just drop the expired ones.
+                if now - stat.st_mtime > self.negative_ttl_seconds:
                     self._remove(path)
                 continue
 

@@ -59,6 +59,10 @@ class UpstreamHandler(BaseHTTPRequestHandler):
             self._send(200, "image/png", PNG_BODY, {"Cache-Control": path[len("/cc/") :]})
         elif path == "/expired":
             self._send(200, "image/png", PNG_BODY, {"Expires": "Thu, 01 Jan 1970 00:00:00 GMT"})
+        elif path == "/counted-404":
+            UpstreamHandler.hits[path] = UpstreamHandler.hits.get(path, 0) + 1
+            time.sleep(0.2)
+            self._send(404, "text/plain", b"gone")
         elif path == "/svg":
             self._send(200, "image/svg+xml", b"<svg><script>alert(1)</script></svg>")
         elif path == "/html":
@@ -130,6 +134,7 @@ def make_client(monkeypatch, tmp_path):
             "API_KEY",
             "SIGNING_KEY",
             "DNS_TIMEOUT",
+            "NEGATIVE_CACHE_TTL",
             "ALLOWED_HOSTS",
             "MAX_IMAGE_BYTES",
             "DOWNLOAD_DEADLINE",

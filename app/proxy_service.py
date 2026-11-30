@@ -41,6 +41,10 @@ DEFAULT_CLIENT_MAX_AGE = 86400
 # The body is relayed decoded (see stream_body), so Content-Encoding is never
 # passed through, and Content-Length only when the upstream body was not
 # encoded.
+# Upstream failures worth remembering for NEGATIVE_CACHE_TTL. Errors decided
+# before contacting the upstream (400, 401, 403) are cheap to recompute.
+NEGATIVE_CACHE_STATUSES = {404, 413, 415, 502, 504}
+
 PASSTHROUGH_RESPONSE_HEADERS = {
     "content-length",
     "cache-control",
@@ -232,6 +236,9 @@ def fetch_remote_image(
         entry = cache.open_entry(url)
         if entry is not None:
             return cached_result(cache, entry, head_only)
+        failure = cached_failure(cache, url)
+        if failure is not None:
+            return failure
 
     deadline_seconds = deadline_seconds or timeout * 3
     deadline = time.monotonic() + deadline_seconds
@@ -249,12 +256,28 @@ def fetch_remote_image(
         waited,
     ):
         if waited:
+            # The lock holder may have stored the image, or its failure.
             entry = cache.open_entry(url)
             if entry is not None:
                 return cached_result(cache, entry)
+            failure = cached_failure(cache, url)
+            if failure is not None:
+                return failure
         if not acquired:
             logger.info("Cache lock wait timed out for %s; fetching anyway", url)
-        return _fetch_upstream(*fetch_args)
+
+        result = _fetch_upstream(*fetch_args)
+        if "error" in result and result["status_code"] in NEGATIVE_CACHE_STATUSES:
+            cache.store_failure(url, result["status_code"], result["error"])
+        return result
+
+
+def cached_failure(cache: ImageCache, url: str) -> dict | None:
+    failure = cache.get_failure(url)
+    if failure is None:
+        return None
+    status_code, error = failure
+    return {"error": error, "status_code": status_code}
 
 
 def _fetch_upstream(

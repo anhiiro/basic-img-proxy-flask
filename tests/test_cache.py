@@ -42,7 +42,8 @@ def test_cache_stores_decoded_body(make_client, upstream, allow_loopback):
 def test_truncated_upstream_is_not_cached(make_client, upstream, allow_loopback, tmp_path):
     client = make_client(ENABLE_CACHE="true")
     assert get_img(client, f"{upstream}/truncated").status_code == 502
-    assert not list((tmp_path / "cache").iterdir())
+    # Only the short-lived failure record may exist, never an image entry.
+    assert not list((tmp_path / "cache").glob("*.img"))
 
 
 def test_failed_store_keeps_no_partial_file(tmp_path):

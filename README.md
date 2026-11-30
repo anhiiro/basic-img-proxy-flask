@@ -93,6 +93,7 @@ All settings are environment variables (a `.env` file is loaded automatically).
 | `CACHE_DIR`         | `.cache`     | Cache directory                                                   |
 | `CACHE_TTL`         | `86400`      | Cache entry lifetime in seconds (`0` = never expire)              |
 | `CACHE_MAX_BYTES`   | `524288000`  | Cache size limit, LRU eviction (`0` = unlimited)                  |
+| `NEGATIVE_CACHE_TTL`| `60`         | Seconds to remember upstream failures (`0` = disabled)            |
 | `WEB_CONCURRENCY`   | CPU count    | Gunicorn worker processes                                         |
 | `GUNICORN_THREADS`  | `16`         | Threads per gunicorn worker                                       |
 
@@ -126,6 +127,10 @@ All settings are environment variables (a `.env` file is loaded automatically).
   with a lock file, which works across gunicorn processes. Size-based LRU
   eviction is throttled (after 2% of `CACHE_MAX_BYTES` written or 60 s), so
   the cache may briefly exceed the limit by about that margin.
+- **Negative cache**: with the cache enabled, upstream failures (404, 413,
+  415, 502, 504) are remembered for `NEGATIVE_CACHE_TTL` seconds, so a broken
+  URL is not fetched again on every request. Concurrent requests waiting on
+  the same URL get the remembered failure too.
 - **Abuse**: without `SIGNING_KEY` / `API_KEY` / `ALLOWED_HOSTS` the service
   is an open proxy. For public deployments enable at least one of them and
   add rate limiting at the reverse proxy (e.g. nginx `limit_req`).
