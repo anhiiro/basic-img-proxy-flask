@@ -16,7 +16,8 @@ cp .env.example .env
 python run.py
 ```
 
-Production (Linux; settings come from [gunicorn.conf.py](gunicorn.conf.py)):
+Production: see [DEPLOY.md](DEPLOY.md) (Docker, reverse proxy, systemd).
+Gunicorn alone (Linux; settings come from [gunicorn.conf.py](gunicorn.conf.py)):
 
 ```bash
 gunicorn
