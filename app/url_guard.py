@@ -32,6 +32,45 @@ DEFAULT_DNS_TIMEOUT = 5.0
 # RFC 6052 well-known NAT64 prefix.
 NAT64_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
 
+# Non-public ranges from the IANA special-purpose address registries.
+# ``ipaddress.is_global`` alone is not enough: its tables differ between
+# Python patch releases (e.g. 3.11.9 treats 64:ff9b:1::/48 as global), so the
+# guard keeps its own list and requires both checks to pass.
+BLOCKED_NETWORKS = [
+    ipaddress.ip_network(net)
+    for net in (
+        # IPv4
+        "0.0.0.0/8",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.0.0.0/24",
+        "192.0.2.0/24",
+        "192.88.99.0/24",
+        "192.168.0.0/16",
+        "198.18.0.0/15",
+        "198.51.100.0/24",
+        "203.0.113.0/24",
+        "224.0.0.0/4",
+        "240.0.0.0/4",
+        # IPv6
+        "::/127",
+        "::ffff:0:0/96",
+        "64:ff9b:1::/48",
+        "100::/64",
+        "2001::/23",
+        "2001:db8::/32",
+        "2002::/16",
+        "3fff::/20",
+        "5f00::/16",
+        "fc00::/7",
+        "fe80::/10",
+        "ff00::/8",
+    )
+]
+
 # A lookup that times out keeps its worker thread busy until the OS resolver
 # gives up, so the pool is bounded to cap the number of such threads.
 _dns_pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix="dns")
@@ -72,6 +111,8 @@ def is_public_address(ip: str) -> bool:
         if embedded is not None:
             addr = embedded
 
+    if any(addr in net for net in BLOCKED_NETWORKS if net.version == addr.version):
+        return False
     return addr.is_global and not addr.is_multicast
 
 

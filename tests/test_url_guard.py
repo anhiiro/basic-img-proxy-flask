@@ -78,6 +78,12 @@ def test_unvalidated_host_is_refused(upstream):
         ("2002:7f00:1::", False),  # 6to4 -> 127.0.0.1
         ("2002:a00:1::", False),  # 6to4 -> 10.0.0.1
         ("2001:0:4136:e378:8000:63bf:3fff:fdd2", False),  # Teredo
+        ("100.64.0.1", False),  # carrier-grade NAT
+        ("192.0.0.8", False),  # IETF protocol assignments
+        ("198.18.0.1", False),  # benchmarking
+        ("fc00::1", False),  # unique local
+        ("fe80::1", False),  # link local
+        ("2001:db8::1", False),  # documentation
         ("not-an-ip", False),
     ],
 )
