@@ -2,6 +2,7 @@ import gzip
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import ClassVar
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -15,7 +16,7 @@ PNG_BODY = b"\x89PNG\r\n\x1a\n" + b"\x00" * 2000
 class UpstreamHandler(BaseHTTPRequestHandler):
     """Fake upstream server exposing one scenario per path."""
 
-    hits: dict = {}
+    hits: ClassVar[dict] = {}
 
     def log_message(self, *args):
         pass
@@ -35,9 +36,7 @@ class UpstreamHandler(BaseHTTPRequestHandler):
         query = parse_qs(parsed.query)
         path = parsed.path
 
-        if path == "/png":
-            self._send(200, "image/png", PNG_BODY)
-        elif path == "/png-html-ext.html":
+        if path == "/png" or path == "/png-html-ext.html":
             self._send(200, "image/png", PNG_BODY)
         elif path == "/png-etag":
             self._send(200, "image/png", PNG_BODY, {"ETag": '"upstream-v1"'})

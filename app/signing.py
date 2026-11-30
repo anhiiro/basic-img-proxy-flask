@@ -19,7 +19,6 @@ import hmac
 import os
 import sys
 import time
-from typing import Optional
 from urllib.parse import urlencode
 
 
@@ -27,17 +26,17 @@ class SignatureError(Exception):
     pass
 
 
-def _message(url: str, exp: Optional[int]) -> bytes:
-    return f"{url}\n{exp if exp is not None else ''}".encode("utf-8")
+def _message(url: str, exp: int | None) -> bytes:
+    return f"{url}\n{exp if exp is not None else ''}".encode()
 
 
-def compute_signature(key: str, url: str, exp: Optional[int] = None) -> str:
+def compute_signature(key: str, url: str, exp: int | None = None) -> str:
     digest = hmac.new(key.encode("utf-8"), _message(url, exp), hashlib.sha256).digest()
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
 def verify_signature(
-    key: str, url: str, sig: str, exp: Optional[str] = None, now: Optional[float] = None
+    key: str, url: str, sig: str, exp: str | None = None, now: float | None = None
 ) -> None:
     """Raise SignatureError unless ``sig`` is valid and not expired."""
     exp_value = None
@@ -55,7 +54,7 @@ def verify_signature(
         raise SignatureError("Signature expired")
 
 
-def build_signed_path(key: str, url: str, ttl: Optional[int] = None) -> str:
+def build_signed_path(key: str, url: str, ttl: int | None = None) -> str:
     # The proxy strips surrounding whitespace before verifying.
     url = url.strip()
     params = {"url": url}

@@ -129,8 +129,9 @@ All settings are environment variables (a `.env` file is loaded automatically).
 ```bash
 pip install -r requirements-dev.txt
 pytest
+ruff check . && ruff format --check .   # lint, as run in CI
 ```
 
 The suite runs a local fake upstream server and needs no network access.
 Leaked sockets or files fail the run (see [pytest.ini](pytest.ini)). CI runs it
-on Python 3.10 to 3.13 and boots gunicorn as a smoke test.
+on Python 3.10 to 3.13, lints with ruff and boots gunicorn as a smoke test.

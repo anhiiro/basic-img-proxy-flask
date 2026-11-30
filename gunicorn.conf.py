@@ -20,7 +20,9 @@ def env(name: str, default: str) -> str:
 
 wsgi_app = "app:create_app()"
 
-bind = f"{env('HOST', '0.0.0.0')}:{env('PORT', '8080')}"
+# Gunicorn is meant to sit behind a reverse proxy or in a container, so it
+# listens on all interfaces unless HOST says otherwise.
+bind = f"{env('HOST', '0.0.0.0')}:{env('PORT', '8080')}"  # noqa: S104
 
 worker_class = "gthread"
 workers = int(env("WEB_CONCURRENCY", str(multiprocessing.cpu_count())))
