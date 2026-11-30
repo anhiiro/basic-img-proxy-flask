@@ -1,4 +1,4 @@
-# basic-img-proxy-flask
+# img-proxy-flask
 
 A small Flask service that fetches a remote image and serves it from your own
 origin, with an optional on-disk cache.
