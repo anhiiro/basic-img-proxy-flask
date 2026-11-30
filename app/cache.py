@@ -17,10 +17,11 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Iterable, Iterator, Optional
+from typing import BinaryIO
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +46,7 @@ class CacheEntry:
     # Streaming from the handle opened at lookup time guarantees that the
     # body matches the metadata even if the file is evicted, expired or
     # replaced concurrently (POSIX keeps an unlinked open file readable).
-    file: Optional[BinaryIO] = None
+    file: BinaryIO | None = None
 
     @property
     def etag(self) -> str:
@@ -155,19 +156,20 @@ class ImageCache:
             return
         self._remove(lock_path)
 
-    def get(self, url: str) -> Optional[CacheEntry]:
+    def get(self, url: str) -> CacheEntry | None:
         """Return the entry's metadata only (no open file handle)."""
         entry = self.open_entry(url)
         if entry is not None:
             entry.close()
         return entry
 
-    def open_entry(self, url: str) -> Optional[CacheEntry]:
+    def open_entry(self, url: str) -> CacheEntry | None:
         """Return the entry with an open handle; the caller must close it,
         typically by consuming ``read_body``."""
         path = self._entry_path(url)
         try:
-            f = open(path, "rb")
+            # Not a context manager: the open handle is handed to the caller.
+            f = open(path, "rb")  # noqa: SIM115
         except FileNotFoundError:
             return None
         except OSError:
@@ -192,10 +194,8 @@ class ImageCache:
             return None
 
         # Bump mtime so size-based eviction behaves like an LRU.
-        try:
+        with suppress(OSError):
             os.utime(path)
-        except OSError:
-            pass
 
         return CacheEntry(
             path=path,
@@ -266,7 +266,7 @@ class ImageCache:
             raise OSError(f"Cache entry vanished right after being written: {final_path}")
         return entry
 
-    def _maybe_evict(self, written: int, keep: Optional[Path] = None) -> None:
+    def _maybe_evict(self, written: int, keep: Path | None = None) -> None:
         self._bytes_since_scan += written
         due = (
             self._bytes_since_scan >= self.max_bytes * EVICT_WRITE_FRACTION
@@ -282,7 +282,7 @@ class ImageCache:
         finally:
             self._scan_lock.release()
 
-    def evict(self, keep: Optional[Path] = None) -> None:
+    def evict(self, keep: Path | None = None) -> None:
         """Delete stale temp files and the least recently used entries
         until the cache fits in ``max_bytes``."""
         now = time.time()

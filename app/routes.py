@@ -1,6 +1,6 @@
 import hmac
 
-from flask import Blueprint, current_app, jsonify, request, Response
+from flask import Blueprint, Response, current_app, jsonify, request
 
 from app.proxy_service import fetch_remote_image
 from app.signing import SignatureError, verify_signature
@@ -51,8 +51,10 @@ def check_access(url: str):
 
     provided_key = request.headers.get("X-API-Key", "")
     # Constant-time comparison to avoid leaking the key through timing.
-    if api_key and provided_key and hmac.compare_digest(
-        provided_key.encode("utf-8"), api_key.encode("utf-8")
+    if (
+        api_key
+        and provided_key
+        and hmac.compare_digest(provided_key.encode("utf-8"), api_key.encode("utf-8"))
     ):
         return None
 

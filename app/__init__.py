@@ -36,9 +36,7 @@ def create_app():
     app.config["SIGNING_KEY"] = os.getenv("SIGNING_KEY", "")
     # Optional comma-separated host allow-list, e.g. "cdn.example.com,*.img.net".
     app.config["ALLOWED_HOSTS"] = [
-        host.strip().lower()
-        for host in os.getenv("ALLOWED_HOSTS", "").split(",")
-        if host.strip()
+        host.strip().lower() for host in os.getenv("ALLOWED_HOSTS", "").split(",") if host.strip()
     ]
     app.config["ENABLE_CACHE"] = env_bool("ENABLE_CACHE", False)
     app.config["CACHE_DIR"] = os.getenv("CACHE_DIR", ".cache")

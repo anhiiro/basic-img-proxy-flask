@@ -20,6 +20,7 @@ import ipaddress
 import socket
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from typing import ClassVar
 from urllib.parse import urlparse
 
 import requests
@@ -196,7 +197,7 @@ class _PinnedConnectionMixin:
     bound per session by ``create_guarded_session``.
     """
 
-    pinned_hosts: dict = {}
+    pinned_hosts: ClassVar[dict] = {}
 
     def _new_conn(self):
         pinned_ip = self.pinned_hosts.get(normalize_host(self._dns_host))

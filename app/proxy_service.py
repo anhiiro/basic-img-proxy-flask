@@ -1,6 +1,5 @@
 import logging
 import time
-from typing import Optional
 from urllib.parse import urljoin, urlparse
 
 import requests
@@ -192,7 +191,7 @@ def cached_result(cache: ImageCache, entry, head_only: bool = False) -> dict:
 def fetch_remote_image(
     url: str,
     timeout: int,
-    cache: Optional[ImageCache] = None,
+    cache: ImageCache | None = None,
     max_bytes: int = 0,
     deadline_seconds: float = 0,
     allowed_hosts=(),
@@ -236,7 +235,9 @@ def fetch_remote_image(
 
     # Deduplicate concurrent misses: the lock holder downloads, the others
     # wait and then serve what it stored.
-    with cache.fill_lock(url, wait_seconds=deadline_seconds, stale_seconds=deadline_seconds * 2) as (
+    with cache.fill_lock(
+        url, wait_seconds=deadline_seconds, stale_seconds=deadline_seconds * 2
+    ) as (
         acquired,
         waited,
     ):
@@ -249,7 +250,9 @@ def fetch_remote_image(
         return _fetch_upstream(*fetch_args)
 
 
-def _fetch_upstream(url, timeout, cache, max_bytes, deadline, allowed_hosts, dns_timeout, head_only):
+def _fetch_upstream(
+    url, timeout, cache, max_bytes, deadline, allowed_hosts, dns_timeout, head_only
+):
     session = create_guarded_session()
     upstream = None
     handed_off = False
@@ -284,8 +287,10 @@ def _fetch_upstream(url, timeout, cache, max_bytes, deadline, allowed_hosts, dns
             return {
                 "body": [],
                 "status_code": 200,
-                "headers": [("Content-Type", content_type)]
-                + filter_response_headers(upstream.headers),
+                "headers": [
+                    ("Content-Type", content_type),
+                    *filter_response_headers(upstream.headers),
+                ],
                 "close": lambda: None,
             }
 
@@ -313,8 +318,7 @@ def _fetch_upstream(url, timeout, cache, max_bytes, deadline, allowed_hosts, dns
         return {
             "body": body,
             "status_code": 200,
-            "headers": [("Content-Type", content_type)]
-            + filter_response_headers(upstream.headers),
+            "headers": [("Content-Type", content_type), *filter_response_headers(upstream.headers)],
             "close": close_stream,
         }
 
