@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import tempfile
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -26,6 +27,8 @@ logger = logging.getLogger(__name__)
 ENTRY_SUFFIX = ".img"
 LOCK_SUFFIX = ".lock"
 LOCK_POLL_SECONDS = 0.05
+EVICT_WRITE_FRACTION = 0.02
+EVICT_INTERVAL_SECONDS = 60
 TMP_PREFIX = ".tmp-"
 # Temp files older than this were left behind by a crashed worker.
 STALE_TMP_SECONDS = 3600
@@ -66,6 +69,14 @@ class ImageCache:
         self.cache_dir = Path(cache_dir)
         self.ttl_seconds = ttl_seconds
         self.max_bytes = max_bytes
+
+        # Eviction scans the whole directory, so it is throttled: a scan runs
+        # only after EVICT_WRITE_FRACTION of max_bytes has been written by
+        # this process, or EVICT_INTERVAL_SECONDS have passed. The cache may
+        # therefore briefly exceed max_bytes by roughly that margin.
+        self._scan_lock = threading.Lock()
+        self._bytes_since_scan = 0
+        self._last_scan = float("-inf")
 
     def _entry_path(self, url: str) -> Path:
         digest = hashlib.sha256(url.encode("utf-8")).hexdigest()
@@ -248,12 +259,28 @@ class ImageCache:
             raise
 
         if self.max_bytes:
-            self.evict(keep=final_path)
+            self._maybe_evict(size, keep=final_path)
 
         entry = self.open_entry(url)
         if entry is None:
             raise OSError(f"Cache entry vanished right after being written: {final_path}")
         return entry
+
+    def _maybe_evict(self, written: int, keep: Optional[Path] = None) -> None:
+        self._bytes_since_scan += written
+        due = (
+            self._bytes_since_scan >= self.max_bytes * EVICT_WRITE_FRACTION
+            or time.monotonic() - self._last_scan >= EVICT_INTERVAL_SECONDS
+        )
+        # Never let two threads scan at once; the one that loses just skips.
+        if not due or not self._scan_lock.acquire(blocking=False):
+            return
+        try:
+            self._bytes_since_scan = 0
+            self._last_scan = time.monotonic()
+            self.evict(keep=keep)
+        finally:
+            self._scan_lock.release()
 
     def evict(self, keep: Optional[Path] = None) -> None:
         """Delete stale temp files and the least recently used entries

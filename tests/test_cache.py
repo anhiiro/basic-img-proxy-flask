@@ -193,3 +193,25 @@ def test_stale_lock_takeover_is_not_undone_by_old_owner(tmp_path):
             assert len(list(tmp_path.glob("*.lock"))) == 1
 
     assert not list(tmp_path.glob("*.lock"))
+
+
+def test_eviction_scans_are_throttled(tmp_path, monkeypatch):
+    cache = ImageCache(str(tmp_path), max_bytes=1_000_000)
+    scans = []
+    monkeypatch.setattr(cache, "evict", lambda keep=None: scans.append(keep))
+
+    # First store always scans; small writes afterwards do not.
+    for i in range(10):
+        cache.store(f"u{i}", "image/png", [b"x" * 100]).close()
+    assert len(scans) == 1
+
+    # Writing 2% of max_bytes triggers the next scan.
+    cache.store("big", "image/png", [b"x" * 20_000]).close()
+    assert len(scans) == 2
+
+    # So does the time interval.
+    import app.cache as cache_module
+
+    monkeypatch.setattr(cache_module, "EVICT_INTERVAL_SECONDS", 0)
+    cache.store("later", "image/png", [b"x"]).close()
+    assert len(scans) == 3
