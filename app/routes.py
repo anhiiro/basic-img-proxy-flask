@@ -61,6 +61,8 @@ def proxy_image():
         deadline_seconds=current_app.config["DOWNLOAD_DEADLINE"],
         allowed_hosts=current_app.config["ALLOWED_HOSTS"],
         dns_timeout=current_app.config["DNS_TIMEOUT"],
+        # Flask routes HEAD to GET views; avoid downloading the image for it.
+        head_only=request.method == "HEAD",
     )
 
     if "error" in result:

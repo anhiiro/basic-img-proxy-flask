@@ -161,3 +161,41 @@ def test_blocked_error_check_handles_string_reason():
     tls_error.reason = "CERTIFICATE_VERIFY_FAILED"
     wrapped = requests.exceptions.SSLError(tls_error)
     assert is_blocked_address_error(wrapped) is False
+
+
+# --- HEAD -------------------------------------------------------------------
+
+
+def test_head_does_not_download_body(make_client, upstream, allow_loopback, monkeypatch):
+    import app.proxy_service as proxy_service
+
+    def fail(*args, **kwargs):
+        raise AssertionError("body must not be streamed for HEAD")
+
+    monkeypatch.setattr(proxy_service, "raw_stream", fail)
+    monkeypatch.setattr(proxy_service, "limited_chunks", fail)
+
+    response = make_client().head("/img", query_string={"url": f"{upstream}/png"})
+    assert response.status_code == 200
+    assert response.headers["Content-Type"] == "image/png"
+    assert response.headers["Content-Length"] == str(len(PNG_BODY))
+    assert response.data == b""
+
+
+def test_head_runs_content_checks(make_client, upstream, allow_loopback):
+    client = make_client()
+    assert client.head("/img", query_string={"url": f"{upstream}/svg"}).status_code == 415
+
+
+def test_head_on_miss_does_not_populate_cache(make_client, upstream, allow_loopback, tmp_path):
+    client = make_client(ENABLE_CACHE="true")
+    client.head("/img", query_string={"url": f"{upstream}/png"})
+    assert not (tmp_path / "cache").exists() or not list((tmp_path / "cache").glob("*.img"))
+
+
+def test_head_served_from_cache(make_client, upstream, allow_loopback):
+    client = make_client(ENABLE_CACHE="true")
+    get_img(client, f"{upstream}/png")
+    response = client.head("/img", query_string={"url": f"{upstream}/png"})
+    assert response.status_code == 200
+    assert response.headers["Content-Length"] == str(len(PNG_BODY))

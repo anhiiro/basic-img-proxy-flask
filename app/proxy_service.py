@@ -163,9 +163,12 @@ def open_upstream(
     raise UnsafeURLError("Too many redirects", 502)
 
 
-def cached_result(cache: ImageCache, entry) -> dict:
+def cached_result(cache: ImageCache, entry, head_only: bool = False) -> dict:
+    if head_only:
+        entry.close()
     return {
-        "body": cache.read_body(entry),
+        # An empty list (not b"") so the declared Content-Length is kept.
+        "body": [] if head_only else cache.read_body(entry),
         "status_code": 200,
         "headers": [
             ("Content-Type", entry.content_type),
@@ -182,6 +185,7 @@ def fetch_remote_image(
     deadline_seconds: float = 0,
     allowed_hosts=(),
     dns_timeout: float = 5.0,
+    head_only: bool = False,
 ):
     """Fetch ``url`` and return either a body result or an error result.
 
@@ -190,6 +194,8 @@ def fetch_remote_image(
     :param deadline_seconds: maximum total download time (0 = 3x timeout).
     :param allowed_hosts: optional host allow-list, applied to every redirect hop.
     :param dns_timeout: maximum time for each DNS lookup in seconds.
+    :param head_only: answer a HEAD request: run every check on the upstream
+        response headers but never download the body.
     """
     # Check the allow-list before the cache so that tightening it also
     # stops serving entries cached for hosts that are no longer allowed.
@@ -203,7 +209,7 @@ def fetch_remote_image(
     if cache is not None:
         entry = cache.open_entry(url)
         if entry is not None:
-            return cached_result(cache, entry)
+            return cached_result(cache, entry, head_only)
 
     deadline = time.monotonic() + (deadline_seconds or timeout * 3)
     session = create_guarded_session()
@@ -233,6 +239,16 @@ def fetch_remote_image(
         declared_length = upstream.headers.get("Content-Length", "")
         if max_bytes and declared_length.isdigit() and int(declared_length) > max_bytes:
             raise ImageTooLargeError()
+
+        if head_only:
+            # The upstream connection is closed in ``finally`` without
+            # reading the body; the cache is not populated.
+            return {
+                "body": [],
+                "status_code": 200,
+                "headers": [("Content-Type", content_type)]
+                + filter_response_headers(upstream.headers),
+            }
 
         if cache is not None:
             # iter_content wraps mid-stream failures into requests exceptions,
