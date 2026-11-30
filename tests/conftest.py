@@ -54,6 +54,11 @@ class UpstreamHandler(BaseHTTPRequestHandler):
             self._send(200, "image/png", JPEG_BODY)
         elif path == "/apng":
             self._send(200, "image/apng", PNG_BODY)
+        elif path.startswith("/cc/"):
+            # /cc/<Cache-Control value>, e.g. /cc/max-age=60 or /cc/no-store
+            self._send(200, "image/png", PNG_BODY, {"Cache-Control": path[len("/cc/") :]})
+        elif path == "/expired":
+            self._send(200, "image/png", PNG_BODY, {"Expires": "Thu, 01 Jan 1970 00:00:00 GMT"})
         elif path == "/svg":
             self._send(200, "image/svg+xml", b"<svg><script>alert(1)</script></svg>")
         elif path == "/html":

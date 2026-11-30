@@ -42,6 +42,9 @@ class CacheEntry:
     size: int
     body_offset: int
     created_at: float
+    # Absolute expiry time (epoch seconds), or None when the entry never
+    # expires. It is the earliest of CACHE_TTL and the upstream lifetime.
+    expires_at: float | None = None
     # Open handle positioned at the body, set by ``open_entry`` only.
     # Streaming from the handle opened at lookup time guarantees that the
     # body matches the metadata even if the file is evicted, expired or
@@ -182,13 +185,20 @@ class ImageCache:
             content_type = meta["content_type"]
             size = meta["size"]
             created_at = meta["created_at"]
+            expires_at = meta.get("expires_at")
         except (OSError, ValueError, KeyError):
             f.close()
             logger.warning("Dropping unreadable cache entry %s", path)
             self._remove(path)
             return None
 
-        if self.ttl_seconds and time.time() - created_at > self.ttl_seconds:
+        now = time.time()
+        # The CACHE_TTL check also covers entries written before a lower
+        # TTL was configured.
+        expired = (self.ttl_seconds and now - created_at > self.ttl_seconds) or (
+            expires_at is not None and now > expires_at
+        )
+        if expired:
             f.close()
             self._remove(path)
             return None
@@ -203,11 +213,21 @@ class ImageCache:
             size=size,
             body_offset=body_offset,
             created_at=created_at,
+            expires_at=expires_at,
             file=f,
         )
 
-    def store(self, url: str, content_type: str, chunks: Iterable[bytes]) -> CacheEntry:
+    def store(
+        self,
+        url: str,
+        content_type: str,
+        chunks: Iterable[bytes],
+        ttl: float | None = None,
+    ) -> CacheEntry:
         """Write ``chunks`` to a temp file, then atomically publish it.
+
+        :param ttl: freshness lifetime announced by the upstream, in seconds.
+            The entry expires at the earliest of this and ``ttl_seconds``.
 
         If ``chunks`` raises (timeout, connection reset, size limit, ...),
         the temp file is removed and the previous entry, if any, is kept.
@@ -228,11 +248,14 @@ class ImageCache:
                     f.write(chunk)
                     size += len(chunk)
 
+                created_at = time.time()
+                lifetimes = [t for t in (self.ttl_seconds or None, ttl) if t is not None]
                 meta = {
                     "url": url,
                     "content_type": content_type,
                     "size": size,
-                    "created_at": time.time(),
+                    "created_at": created_at,
+                    "expires_at": created_at + min(lifetimes) if lifetimes else None,
                 }
                 header = json.dumps(meta).encode("utf-8")
                 if len(header) >= header_width:
