@@ -209,8 +209,9 @@ def is_blocked_address_error(exc: BaseException) -> bool:
         seen.add(id(current))
         if isinstance(current, BlockedAddressError):
             return True
-        stack.append(getattr(current, "reason", None))
-        stack.append(current.__cause__)
-        stack.append(current.__context__)
-        stack.extend(arg for arg in current.args if isinstance(arg, BaseException))
+        # ``reason`` is an exception on urllib3 errors but a plain string on
+        # ssl errors, so only follow values that are exceptions.
+        candidates = [getattr(current, "reason", None), current.__cause__, current.__context__]
+        candidates.extend(current.args)
+        stack.extend(c for c in candidates if isinstance(c, BaseException))
     return False

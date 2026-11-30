@@ -147,3 +147,17 @@ def test_host_allow_list_applies_to_redirects(make_client, upstream, allow_loopb
     client = make_client(ALLOWED_HOSTS="127.0.0.1")
     url = f"{upstream}/redirect?to=https://example.com/a.png"
     assert get_img(client, url).status_code == 403
+
+
+def test_blocked_error_check_handles_string_reason():
+    """ssl.SSLError exposes ``reason`` as a str; this used to crash with 500."""
+    import ssl
+
+    import requests
+
+    from app.url_guard import is_blocked_address_error
+
+    tls_error = ssl.SSLCertVerificationError(1, "certificate verify failed")
+    tls_error.reason = "CERTIFICATE_VERIFY_FAILED"
+    wrapped = requests.exceptions.SSLError(tls_error)
+    assert is_blocked_address_error(wrapped) is False
