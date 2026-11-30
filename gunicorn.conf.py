@@ -12,17 +12,23 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+
+def env(name: str, default: str) -> str:
+    """Like os.getenv, but treat an empty value (``NAME=``) as unset."""
+    return os.getenv(name) or default
+
+
 wsgi_app = "app:create_app()"
 
-bind = f"{os.getenv('HOST', '0.0.0.0')}:{os.getenv('PORT', '8080')}"
+bind = f"{env('HOST', '0.0.0.0')}:{env('PORT', '8080')}"
 
 worker_class = "gthread"
-workers = int(os.getenv("WEB_CONCURRENCY", str(multiprocessing.cpu_count())))
-threads = int(os.getenv("GUNICORN_THREADS", "16"))
+workers = int(env("WEB_CONCURRENCY", str(multiprocessing.cpu_count())))
+threads = int(env("GUNICORN_THREADS", "16"))
 
 # A request may legitimately take up to DNS_TIMEOUT + DOWNLOAD_DEADLINE, so
 # the worker timeout must be larger or long downloads get killed mid-way.
-timeout = int(float(os.getenv("DOWNLOAD_DEADLINE", "60")) + float(os.getenv("DNS_TIMEOUT", "5")) + 30)
+timeout = int(float(env("DOWNLOAD_DEADLINE", "60")) + float(env("DNS_TIMEOUT", "5")) + 30)
 graceful_timeout = 30
 keepalive = 5
 
