@@ -1,40 +1,75 @@
-import hashlib
-import mimetypes
-from pathlib import Path
-from urllib.parse import urlparse
+import logging
+import time
+from typing import Optional
+from urllib.parse import urljoin, urlparse
 
 import requests
 
-HOP_BY_HOP_HEADERS = {
-    "connection",
-    "keep-alive",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailers",
-    "transfer-encoding",
-    "upgrade",
+from app.cache import ImageCache
+from app.url_guard import (
+    UnsafeURLError,
+    create_guarded_session,
+    is_blocked_address_error,
+    is_host_allowed,
+    validate_url,
+)
+
+logger = logging.getLogger(__name__)
+
+# Only raster formats are served. SVG is deliberately excluded because it
+# can embed scripts that would run under the proxy's origin (XSS).
+ALLOWED_IMAGE_TYPES = {
+    "image/apng",
+    "image/avif",
+    "image/bmp",
+    "image/gif",
+    "image/jpeg",
+    "image/png",
+    "image/tiff",
+    "image/vnd.microsoft.icon",
+    "image/webp",
+    "image/x-icon",
 }
 
+MAX_REDIRECTS = 5
+REDIRECT_STATUSES = {301, 302, 303, 307, 308}
+CHUNK_SIZE = 64 * 1024
+
 PASSTHROUGH_RESPONSE_HEADERS = {
-    "content-type",
     "content-length",
-    "content-disposition",
     "content-encoding",
     "cache-control",
     "etag",
     "last-modified",
     "expires",
-    "accept-ranges",
 }
 
 
-def is_valid_url(url: str) -> bool:
-    try:
-        parsed = urlparse(url)
-        return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
-    except Exception:
-        return False
+class ImageTooLargeError(Exception):
+    pass
+
+
+class DeadlineExceededError(Exception):
+    pass
+
+
+def limited_chunks(chunks, max_bytes: int, deadline: float):
+    """Pass chunks through, aborting on size or total-time overrun.
+
+    The ``timeout`` given to requests only bounds each individual socket
+    read, so a server trickling one byte at a time could otherwise hold a
+    worker forever. ``deadline`` is an absolute ``time.monotonic()`` value.
+    """
+    received = 0
+    for chunk in chunks:
+        if not chunk:
+            continue
+        received += len(chunk)
+        if max_bytes and received > max_bytes:
+            raise ImageTooLargeError()
+        if time.monotonic() > deadline:
+            raise DeadlineExceededError()
+        yield chunk
 
 
 def build_request_headers(img_url: str) -> dict:
@@ -49,125 +84,182 @@ def build_request_headers(img_url: str) -> dict:
         ),
         "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
+        # Images are already compressed; asking for identity avoids having
+        # to keep Content-Encoding in sync between upstream and our client.
+        "Accept-Encoding": "identity",
         "Referer": origin + "/",
         "Origin": origin,
     }
 
 
-def filter_response_headers(upstream_headers):
-    headers = []
-    for key, value in upstream_headers.items():
-        key_lower = key.lower()
-
-        if key_lower in HOP_BY_HOP_HEADERS:
-            continue
-
-        if key_lower in PASSTHROUGH_RESPONSE_HEADERS:
-            headers.append((key, value))
-
-    return headers
+def filter_response_headers(upstream_headers) -> list:
+    return [
+        (key, value)
+        for key, value in upstream_headers.items()
+        if key.lower() in PASSTHROUGH_RESPONSE_HEADERS
+    ]
 
 
-def build_cache_path(cache_dir: str, img_url: str) -> Path:
-    parsed = urlparse(img_url)
-    suffix = Path(parsed.path).suffix or ".bin"
-    digest = hashlib.sha256(img_url.encode("utf-8")).hexdigest()
-    return Path(cache_dir) / f"{digest}{suffix}"
+def normalize_content_type(content_type: str) -> str:
+    """Strip parameters such as charset: "image/png; x=y" -> "image/png"."""
+    return content_type.split(";", 1)[0].strip().lower()
 
 
-def guess_content_type(file_path: Path) -> str:
-    content_type, _ = mimetypes.guess_type(str(file_path))
-    return content_type or "application/octet-stream"
+def error_result(status_code: int, message: str, **extra) -> dict:
+    return {"error": {"error": message, **extra}, "status_code": status_code}
 
 
-def raw_stream(upstream, chunk_size=8192):
+def raw_stream(upstream, session, max_bytes: int, deadline: float):
+    """Relay the upstream body as-is, then release the connection."""
     try:
-        for chunk in upstream.raw.stream(chunk_size, decode_content=False):
-            if chunk:
-                yield chunk
+        yield from limited_chunks(
+            upstream.raw.stream(CHUNK_SIZE, decode_content=False), max_bytes, deadline
+        )
+    except Exception:
+        # Headers are already sent, so the status cannot change any more;
+        # the client simply receives a truncated body.
+        logger.warning("Upstream stream aborted for %s", upstream.url, exc_info=True)
     finally:
         upstream.close()
+        session.close()
 
 
-def fetch_remote_image(url: str, timeout: int, enable_cache: bool, cache_dir: str):
-    if not is_valid_url(url):
-        return {
-            "error": {"error": "Invalid url"},
-            "status_code": 400,
-        }
+def open_upstream(
+    session: requests.Session, url: str, timeout: int, deadline: float, allowed_hosts=()
+):
+    """GET the URL, following redirects manually.
 
-    try:
-        cache_path = None
-
-        if enable_cache:
-            Path(cache_dir).mkdir(parents=True, exist_ok=True)
-            cache_path = build_cache_path(cache_dir, url)
-
-            if cache_path.exists():
-                return {
-                    "body": open(cache_path, "rb"),
-                    "status_code": 200,
-                    "headers": [("Content-Type", guess_content_type(cache_path))],
-                }
-
-        headers = build_request_headers(url)
-
-        session = requests.Session()
+    Redirects are not delegated to requests so that every hop is validated
+    against the SSRF rules before any connection is made.
+    """
+    for _ in range(MAX_REDIRECTS + 1):
+        if time.monotonic() > deadline:
+            raise DeadlineExceededError()
+        validate_url(url, allowed_hosts)
         upstream = session.get(
             url,
-            headers=headers,
+            headers=build_request_headers(url),
             stream=True,
             timeout=timeout,
-            allow_redirects=True,
+            allow_redirects=False,
         )
 
-        content_type = upstream.headers.get("Content-Type", "")
-        if upstream.status_code == 200 and not content_type.lower().startswith("image/"):
-            upstream.close()
-            session.close()
-            return {
-                "error": {
-                    "error": "URL did not return an image",
-                    "content_type": content_type,
-                },
-                "status_code": 415,
-            }
+        if upstream.status_code not in REDIRECT_STATUSES:
+            return upstream
 
-        response_headers = filter_response_headers(upstream.headers)
+        location = upstream.headers.get("Location")
+        upstream.close()
+        if not location:
+            raise UnsafeURLError("Redirect without Location header", 502)
+        url = urljoin(url, location)
 
-        if enable_cache and cache_path and upstream.status_code == 200:
-            with open(cache_path, "wb") as f:
-                for chunk in upstream.raw.stream(8192, decode_content=False):
-                    if chunk:
-                        f.write(chunk)
+    raise UnsafeURLError("Too many redirects", 502)
 
-            upstream.close()
-            session.close()
 
-            return {
-                "body": open(cache_path, "rb"),
-                "status_code": 200,
-                "headers": [
-                    ("Content-Type", upstream.headers.get("Content-Type", guess_content_type(cache_path))),
-                ],
-            }
+def cached_result(cache: ImageCache, entry) -> dict:
+    return {
+        "body": cache.read_body(entry),
+        "status_code": 200,
+        "headers": [
+            ("Content-Type", entry.content_type),
+            ("Content-Length", str(entry.size)),
+        ],
+    }
 
+
+def fetch_remote_image(
+    url: str,
+    timeout: int,
+    cache: Optional[ImageCache] = None,
+    max_bytes: int = 0,
+    deadline_seconds: float = 0,
+    allowed_hosts=(),
+):
+    """Fetch ``url`` and return either a body result or an error result.
+
+    :param timeout: per-connect / per-read socket timeout in seconds.
+    :param max_bytes: maximum image size (0 = unlimited).
+    :param deadline_seconds: maximum total download time (0 = 3x timeout).
+    :param allowed_hosts: optional host allow-list, applied to every redirect hop.
+    """
+    # Check the allow-list before the cache so that tightening it also
+    # stops serving entries cached for hosts that are no longer allowed.
+    try:
+        parsed_host = urlparse(url).hostname or ""
+    except ValueError:
+        parsed_host = ""
+    if not is_host_allowed(parsed_host, allowed_hosts):
+        return error_result(403, "Host is not in the allow-list")
+
+    if cache is not None:
+        entry = cache.get(url)
+        if entry is not None:
+            return cached_result(cache, entry)
+
+    deadline = time.monotonic() + (deadline_seconds or timeout * 3)
+    session = create_guarded_session()
+    upstream = None
+    handed_off = False
+
+    try:
+        upstream = open_upstream(session, url, timeout, deadline, allowed_hosts)
+
+        # Never relay upstream error pages: their body and content type are
+        # attacker-controlled (e.g. an HTML page served from our origin).
+        if upstream.status_code != 200:
+            return error_result(
+                404 if upstream.status_code == 404 else 502,
+                "Upstream returned an error",
+                upstream_status=upstream.status_code,
+            )
+
+        content_type = normalize_content_type(upstream.headers.get("Content-Type", ""))
+        if content_type not in ALLOWED_IMAGE_TYPES:
+            return error_result(
+                415, "URL did not return a supported image", content_type=content_type
+            )
+
+        # Reject early when the server announces an oversized body. The
+        # streamed byte count is still enforced since the header may lie.
+        declared_length = upstream.headers.get("Content-Length", "")
+        if max_bytes and declared_length.isdigit() and int(declared_length) > max_bytes:
+            raise ImageTooLargeError()
+
+        if cache is not None:
+            # iter_content wraps mid-stream failures into requests exceptions,
+            # which are handled below; a failed write never leaves a partial
+            # entry behind.
+            entry = cache.store(
+                url,
+                content_type,
+                limited_chunks(upstream.iter_content(CHUNK_SIZE), max_bytes, deadline),
+            )
+            return cached_result(cache, entry)
+
+        handed_off = True
         return {
-            "body": raw_stream(upstream),
-            "status_code": upstream.status_code,
-            "headers": response_headers,
+            "body": raw_stream(upstream, session, max_bytes, deadline),
+            "status_code": 200,
+            "headers": [("Content-Type", content_type)]
+            + filter_response_headers(upstream.headers),
         }
 
+    except ImageTooLargeError:
+        return error_result(413, "Image is too large", max_bytes=max_bytes)
+    except DeadlineExceededError:
+        return error_result(504, "Upstream download took too long")
+    except UnsafeURLError as exc:
+        return error_result(exc.status_code, str(exc))
     except requests.exceptions.Timeout:
-        return {
-            "error": {"error": "Upstream timeout"},
-            "status_code": 504,
-        }
+        return error_result(504, "Upstream timeout")
     except requests.exceptions.RequestException as exc:
-        return {
-            "error": {
-                "error": "Upstream request failed",
-                "detail": str(exc),
-            },
-            "status_code": 502,
-        }
+        if is_blocked_address_error(exc):
+            return error_result(403, "Destination address is not allowed")
+        logger.info("Upstream request failed for %s: %s", url, exc)
+        return error_result(502, "Upstream request failed")
+    finally:
+        # Unless the streaming generator took ownership, release everything.
+        if not handed_off:
+            if upstream is not None:
+                upstream.close()
+            session.close()

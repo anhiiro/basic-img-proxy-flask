@@ -4,22 +4,64 @@ from dotenv import load_dotenv
 from flask import Flask
 from werkzeug.middleware.proxy_fix import ProxyFix
 
+from app.cache import ImageCache
 from app.routes import bp
 
 load_dotenv()
 
 
+def env_bool(name: str, default: bool = False) -> bool:
+    """Parse a boolean environment variable ("1", "true", "yes", "on")."""
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
 def create_app():
     app = Flask(__name__)
 
-    app.config["DEBUG"] = os.getenv("FLASK_ENV", "development") == "development"
+    # Debug mode exposes the Werkzeug debugger (remote code execution),
+    # so it must be enabled explicitly and is never on by default.
+    app.config["DEBUG"] = env_bool("FLASK_DEBUG", False)
     app.config["HOST"] = os.getenv("HOST", "127.0.0.1")
     app.config["PORT"] = int(os.getenv("PORT", "8080"))
     app.config["PROXY_TIMEOUT"] = int(os.getenv("PROXY_TIMEOUT", "20"))
-    app.config["ENABLE_CACHE"] = os.getenv("ENABLE_CACHE", "false").lower() == "true"
+    app.config["MAX_IMAGE_BYTES"] = int(os.getenv("MAX_IMAGE_BYTES", str(10 * 1024 * 1024)))
+    app.config["DOWNLOAD_DEADLINE"] = float(os.getenv("DOWNLOAD_DEADLINE", "60"))
+    # Optional shared secret; when set, /img requires it (see routes.py).
+    app.config["API_KEY"] = os.getenv("API_KEY", "")
+    # Optional comma-separated host allow-list, e.g. "cdn.example.com,*.img.net".
+    app.config["ALLOWED_HOSTS"] = [
+        host.strip().lower()
+        for host in os.getenv("ALLOWED_HOSTS", "").split(",")
+        if host.strip()
+    ]
+    app.config["ENABLE_CACHE"] = env_bool("ENABLE_CACHE", False)
     app.config["CACHE_DIR"] = os.getenv("CACHE_DIR", ".cache")
+    app.config["CACHE_TTL"] = int(os.getenv("CACHE_TTL", "86400"))
+    app.config["CACHE_MAX_BYTES"] = int(os.getenv("CACHE_MAX_BYTES", str(500 * 1024 * 1024)))
 
-    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+    # Only trust X-Forwarded-* headers when running behind a known number
+    # of reverse proxies; otherwise clients could spoof their IP/host.
+    trusted_proxies = int(os.getenv("TRUSTED_PROXIES", "0"))
+    if trusted_proxies > 0:
+        app.wsgi_app = ProxyFix(
+            app.wsgi_app,
+            x_for=trusted_proxies,
+            x_proto=trusted_proxies,
+            x_host=trusted_proxies,
+        )
+
+    app.extensions["image_cache"] = (
+        ImageCache(
+            app.config["CACHE_DIR"],
+            ttl_seconds=app.config["CACHE_TTL"],
+            max_bytes=app.config["CACHE_MAX_BYTES"],
+        )
+        if app.config["ENABLE_CACHE"]
+        else None
+    )
 
     app.register_blueprint(bp)
 
