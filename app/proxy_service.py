@@ -12,6 +12,21 @@ from app.url_guard import (
     validate_url,
 )
 
+# Only raster formats are served. SVG is deliberately excluded because it
+# can embed scripts that would run under the proxy's origin (XSS).
+ALLOWED_IMAGE_TYPES = {
+    "image/apng",
+    "image/avif",
+    "image/bmp",
+    "image/gif",
+    "image/jpeg",
+    "image/png",
+    "image/tiff",
+    "image/vnd.microsoft.icon",
+    "image/webp",
+    "image/x-icon",
+}
+
 MAX_REDIRECTS = 5
 REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 
@@ -68,6 +83,11 @@ def filter_response_headers(upstream_headers):
             headers.append((key, value))
 
     return headers
+
+
+def normalize_content_type(content_type: str) -> str:
+    """Strip parameters such as charset: "image/png; x=y" -> "image/png"."""
+    return content_type.split(";", 1)[0].strip().lower()
 
 
 def build_cache_path(cache_dir: str, img_url: str) -> Path:
@@ -138,13 +158,27 @@ def fetch_remote_image(url: str, timeout: int, enable_cache: bool, cache_dir: st
 
         upstream = open_upstream(session, url, timeout)
 
-        content_type = upstream.headers.get("Content-Type", "")
-        if upstream.status_code == 200 and not content_type.lower().startswith("image/"):
+        # Never relay upstream error pages: their body and content type are
+        # attacker-controlled (e.g. an HTML page served from our origin).
+        if upstream.status_code != 200:
+            upstream_status = upstream.status_code
             upstream.close()
             session.close()
             return {
                 "error": {
-                    "error": "URL did not return an image",
+                    "error": "Upstream returned an error",
+                    "upstream_status": upstream_status,
+                },
+                "status_code": 404 if upstream_status == 404 else 502,
+            }
+
+        content_type = normalize_content_type(upstream.headers.get("Content-Type", ""))
+        if content_type not in ALLOWED_IMAGE_TYPES:
+            upstream.close()
+            session.close()
+            return {
+                "error": {
+                    "error": "URL did not return a supported image",
                     "content_type": content_type,
                 },
                 "status_code": 415,
@@ -152,7 +186,7 @@ def fetch_remote_image(url: str, timeout: int, enable_cache: bool, cache_dir: st
 
         response_headers = filter_response_headers(upstream.headers)
 
-        if enable_cache and cache_path and upstream.status_code == 200:
+        if enable_cache and cache_path:
             with open(cache_path, "wb") as f:
                 for chunk in upstream.raw.stream(8192, decode_content=False):
                     if chunk:
@@ -165,13 +199,13 @@ def fetch_remote_image(url: str, timeout: int, enable_cache: bool, cache_dir: st
                 "body": open(cache_path, "rb"),
                 "status_code": 200,
                 "headers": [
-                    ("Content-Type", upstream.headers.get("Content-Type", guess_content_type(cache_path))),
+                    ("Content-Type", content_type),
                 ],
             }
 
         return {
             "body": raw_stream(upstream),
-            "status_code": upstream.status_code,
+            "status_code": 200,
             "headers": response_headers,
         }
 

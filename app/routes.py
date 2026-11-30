@@ -5,6 +5,16 @@ from app.proxy_service import fetch_remote_image
 bp = Blueprint("main", __name__)
 
 
+@bp.after_request
+def add_security_headers(response):
+    # Defense in depth: forbid MIME sniffing and neutralise any active
+    # content in case a non-image body is ever returned.
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+
 @bp.get("/")
 def index():
     return {
