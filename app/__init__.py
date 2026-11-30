@@ -9,17 +9,36 @@ from app.routes import bp
 load_dotenv()
 
 
+def env_bool(name: str, default: bool = False) -> bool:
+    """Parse a boolean environment variable ("1", "true", "yes", "on")."""
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
 def create_app():
     app = Flask(__name__)
 
-    app.config["DEBUG"] = os.getenv("FLASK_ENV", "development") == "development"
+    # Debug mode exposes the Werkzeug debugger (remote code execution),
+    # so it must be enabled explicitly and is never on by default.
+    app.config["DEBUG"] = env_bool("FLASK_DEBUG", False)
     app.config["HOST"] = os.getenv("HOST", "127.0.0.1")
     app.config["PORT"] = int(os.getenv("PORT", "8080"))
     app.config["PROXY_TIMEOUT"] = int(os.getenv("PROXY_TIMEOUT", "20"))
-    app.config["ENABLE_CACHE"] = os.getenv("ENABLE_CACHE", "false").lower() == "true"
+    app.config["ENABLE_CACHE"] = env_bool("ENABLE_CACHE", False)
     app.config["CACHE_DIR"] = os.getenv("CACHE_DIR", ".cache")
 
-    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+    # Only trust X-Forwarded-* headers when running behind a known number
+    # of reverse proxies; otherwise clients could spoof their IP/host.
+    trusted_proxies = int(os.getenv("TRUSTED_PROXIES", "0"))
+    if trusted_proxies > 0:
+        app.wsgi_app = ProxyFix(
+            app.wsgi_app,
+            x_for=trusted_proxies,
+            x_proto=trusted_proxies,
+            x_host=trusted_proxies,
+        )
 
     app.register_blueprint(bp)
 
