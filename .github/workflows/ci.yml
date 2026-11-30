@@ -138,3 +138,47 @@ jobs:
       - name: Compose logs
         if: always()
         run: docker compose --profile nginx logs
+
+  systemd:
+    # Installs the app exactly as DEPLOY.md describes and runs the unit.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install app as in DEPLOY.md
+        run: |
+          sudo useradd --system --no-create-home --shell /usr/sbin/nologin img-proxy
+          sudo mkdir -p /opt/img-proxy-flask
+          sudo cp -r app gunicorn.conf.py requirements.txt /opt/img-proxy-flask/
+          sudo python -m venv /opt/img-proxy-flask/.venv
+          sudo /opt/img-proxy-flask/.venv/bin/pip install -q -r /opt/img-proxy-flask/requirements.txt
+          sudo install -d -m 0750 -g img-proxy /etc/img-proxy
+          sudo install -m 0640 -g img-proxy deploy/systemd/img-proxy.env.example /etc/img-proxy/img-proxy.env
+          sudo cp deploy/systemd/img-proxy.service /etc/systemd/system/
+      - name: Verify unit
+        run: sudo systemd-analyze verify /etc/systemd/system/img-proxy.service
+      - name: Start service
+        run: |
+          sudo systemctl daemon-reload
+          sudo systemctl start img-proxy
+          for i in $(seq 30); do curl -sf http://127.0.0.1:8080/health && break; sleep 1; done
+      - name: Check service
+        run: |
+          curl -sf http://127.0.0.1:8080/health
+          test "$(curl -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:8080/img?url=http://127.0.0.1:8080/health')" = "403"
+          # Workers run as the service user and the cache dir belongs to it.
+          # (compare UIDs: ps truncates user names longer than 8 characters)
+          test "$(ps -o uid= -C gunicorn | tr -d ' ' | sort -u)" = "$(id -u img-proxy)"
+          test "$(stat -c %U /var/cache/img-proxy)" = "img-proxy"
+          sudo systemctl reload img-proxy
+          sleep 2
+          systemctl is-active img-proxy
+          curl -sf http://127.0.0.1:8080/health
+      - name: Security exposure score
+        if: always()
+        run: systemd-analyze security img-proxy --no-pager | tail -1
+      - name: Service logs
+        if: always()
+        run: sudo journalctl -u img-proxy --no-pager
