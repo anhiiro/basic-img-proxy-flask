@@ -22,7 +22,7 @@ def add_security_headers(response):
 def index():
     return {
         "ok": True,
-        "service": "flask-image-proxy",
+        "service": "img-proxy-flask",
         "usage": {
             "health": "/health",
             "proxy": "/img?url=https://example.com/image.jpg",
