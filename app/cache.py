@@ -17,7 +17,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Iterator, Optional
+from typing import BinaryIO, Iterable, Iterator, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +34,16 @@ class CacheEntry:
     size: int
     body_offset: int
     created_at: float
+    # Open handle positioned at the body, set by ``open_entry`` only.
+    # Streaming from the handle opened at lookup time guarantees that the
+    # body matches the metadata even if the file is evicted, expired or
+    # replaced concurrently (POSIX keeps an unlinked open file readable).
+    file: Optional[BinaryIO] = None
+
+    def close(self) -> None:
+        if self.file is not None:
+            self.file.close()
+            self.file = None
 
 
 class ImageCache:
@@ -54,19 +64,38 @@ class ImageCache:
         return self.cache_dir / f"{digest}{ENTRY_SUFFIX}"
 
     def get(self, url: str) -> Optional[CacheEntry]:
+        """Return the entry's metadata only (no open file handle)."""
+        entry = self.open_entry(url)
+        if entry is not None:
+            entry.close()
+        return entry
+
+    def open_entry(self, url: str) -> Optional[CacheEntry]:
+        """Return the entry with an open handle; the caller must close it,
+        typically by consuming ``read_body``."""
         path = self._entry_path(url)
         try:
-            with open(path, "rb") as f:
-                meta = json.loads(f.readline())
-                body_offset = f.tell()
+            f = open(path, "rb")
         except FileNotFoundError:
             return None
-        except (OSError, ValueError):
+        except OSError:
+            logger.warning("Cannot open cache entry %s", path)
+            return None
+
+        try:
+            meta = json.loads(f.readline())
+            body_offset = f.tell()
+            content_type = meta["content_type"]
+            size = meta["size"]
+            created_at = meta["created_at"]
+        except (OSError, ValueError, KeyError):
+            f.close()
             logger.warning("Dropping unreadable cache entry %s", path)
             self._remove(path)
             return None
 
-        if self.ttl_seconds and time.time() - meta["created_at"] > self.ttl_seconds:
+        if self.ttl_seconds and time.time() - created_at > self.ttl_seconds:
+            f.close()
             self._remove(path)
             return None
 
@@ -78,10 +107,11 @@ class ImageCache:
 
         return CacheEntry(
             path=path,
-            content_type=meta["content_type"],
-            size=meta["size"],
+            content_type=content_type,
+            size=size,
             body_offset=body_offset,
-            created_at=meta["created_at"],
+            created_at=created_at,
+            file=f,
         )
 
     def store(self, url: str, content_type: str, chunks: Iterable[bytes]) -> CacheEntry:
@@ -127,7 +157,7 @@ class ImageCache:
                 # Windows refuses to replace a file another request is
                 # currently reading. The existing entry is for the same URL,
                 # so keep it and discard ours.
-                existing = self.get(url)
+                existing = self.open_entry(url)
                 if existing is None:
                     raise
                 self._remove(tmp_path)
@@ -139,13 +169,10 @@ class ImageCache:
         if self.max_bytes:
             self.evict(keep=final_path)
 
-        return CacheEntry(
-            path=final_path,
-            content_type=content_type,
-            size=size,
-            body_offset=header_width,
-            created_at=meta["created_at"],
-        )
+        entry = self.open_entry(url)
+        if entry is None:
+            raise OSError(f"Cache entry vanished right after being written: {final_path}")
+        return entry
 
     def evict(self, keep: Optional[Path] = None) -> None:
         """Delete stale temp files and the least recently used entries
@@ -180,13 +207,19 @@ class ImageCache:
 
     @staticmethod
     def read_body(entry: CacheEntry, chunk_size: int = 64 * 1024) -> Iterator[bytes]:
-        with open(entry.path, "rb") as f:
+        """Stream the body from the handle opened at lookup, then close it."""
+        try:
+            f = entry.file
+            if f is None:
+                raise ValueError("Entry has no open file; use open_entry()")
             f.seek(entry.body_offset)
             while True:
                 chunk = f.read(chunk_size)
                 if not chunk:
                     break
                 yield chunk
+        finally:
+            entry.close()
 
     @staticmethod
     def _remove(path: Path) -> None:

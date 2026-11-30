@@ -192,7 +192,7 @@ def fetch_remote_image(
         return error_result(403, "Host is not in the allow-list")
 
     if cache is not None:
-        entry = cache.get(url)
+        entry = cache.open_entry(url)
         if entry is not None:
             return cached_result(cache, entry)
 

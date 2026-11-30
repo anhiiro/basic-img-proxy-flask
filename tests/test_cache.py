@@ -61,7 +61,7 @@ def test_failed_store_keeps_no_partial_file(tmp_path):
 
 def test_ttl_expiry(tmp_path):
     cache = ImageCache(str(tmp_path), ttl_seconds=1)
-    cache.store("u", "image/png", [b"data"])
+    cache.store("u", "image/png", [b"data"]).close()
     assert cache.get("u") is not None
     time.sleep(1.1)
     assert cache.get("u") is None
@@ -72,12 +72,12 @@ def test_lru_eviction(tmp_path):
     cache = ImageCache(str(tmp_path), max_bytes=entry_size * 3 + 100)
 
     for key in ("a", "b", "c"):
-        cache.store(key, "image/png", [b"x" * 1000])
+        cache.store(key, "image/png", [b"x" * 1000]).close()
         time.sleep(0.05)
 
     cache.get("a")  # mark "a" as recently used
     time.sleep(0.05)
-    cache.store("d", "image/png", [b"x" * 1000])
+    cache.store("d", "image/png", [b"x" * 1000]).close()
 
     # "b" is now the least recently used entry and must be the one evicted.
     survivors = {key for key in "abcd" if cache.get(key)}
@@ -91,5 +91,29 @@ def test_stale_temp_files_are_cleaned(tmp_path):
     old = time.time() - 7200
     os.utime(stale, (old, old))
 
-    cache.store("u", "image/png", [b"data"])
+    cache.store("u", "image/png", [b"data"]).close()
     assert not stale.exists()
+
+
+def test_body_matches_metadata_when_entry_is_replaced(tmp_path):
+    """The handle opened at lookup must keep serving the original body even if
+    another request replaces the entry before the body is streamed."""
+    cache = ImageCache(str(tmp_path))
+    cache.store("u", "image/png", [b"old-body"]).close()
+
+    entry = cache.open_entry("u")
+    # On POSIX this replaces the file; on Windows the replace is refused
+    # because the file is open and the existing entry is kept. Either way the
+    # open handle must still yield the original bytes.
+    cache.store("u", "image/png", [b"a-much-longer-new-body"]).close()
+
+    body = b"".join(cache.read_body(entry))
+    assert body == b"old-body"
+    assert entry.size == len(body)
+    assert entry.file is None  # handle released after streaming
+
+
+def test_get_does_not_leak_handles(tmp_path):
+    cache = ImageCache(str(tmp_path))
+    cache.store("u", "image/png", [b"data"]).close()
+    assert cache.get("u").file is None
