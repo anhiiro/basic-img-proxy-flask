@@ -30,5 +30,20 @@ services:
     cap_drop:
       - ALL
 
+  # Optional reverse proxy: `docker compose --profile nginx up -d`.
+  # Set TRUSTED_PROXIES=1 so the app trusts nginx's X-Forwarded-* headers.
+  nginx:
+    image: nginx:stable-alpine
+    profiles: ["nginx"]
+    restart: unless-stopped
+    depends_on:
+      img-proxy:
+        condition: service_healthy
+    ports:
+      - "${NGINX_PORT:-80}:80"
+    volumes:
+      - ./deploy/nginx/compose.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./deploy/nginx/img-proxy-proxy.conf:/etc/nginx/img-proxy/img-proxy-proxy.conf:ro
+
 volumes:
   cache:
