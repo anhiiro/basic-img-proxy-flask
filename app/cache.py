@@ -40,6 +40,12 @@ class CacheEntry:
     # replaced concurrently (POSIX keeps an unlinked open file readable).
     file: Optional[BinaryIO] = None
 
+    @property
+    def etag(self) -> str:
+        # The file name identifies the URL and created_at the version, so a
+        # refetched image always gets a new validator.
+        return f"{self.path.stem[:16]}-{int(self.created_at * 1000):x}"
+
     def close(self) -> None:
         if self.file is not None:
             self.file.close()

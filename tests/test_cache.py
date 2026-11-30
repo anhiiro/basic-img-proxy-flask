@@ -117,3 +117,29 @@ def test_get_does_not_leak_handles(tmp_path):
     cache = ImageCache(str(tmp_path))
     cache.store("u", "image/png", [b"data"]).close()
     assert cache.get("u").file is None
+
+
+def test_cached_response_has_cache_headers(make_client, upstream, allow_loopback):
+    client = make_client(ENABLE_CACHE="true", CACHE_TTL="3600")
+    response = get_img(client, f"{upstream}/png")
+    max_age = int(response.headers["Cache-Control"].split("max-age=")[1])
+    assert response.headers["Cache-Control"].startswith("public")
+    assert 3590 <= max_age <= 3600
+    assert response.headers["ETag"]
+
+
+def test_conditional_request_returns_304(make_client, upstream, allow_loopback):
+    client = make_client(ENABLE_CACHE="true")
+    etag = get_img(client, f"{upstream}/png").headers["ETag"]
+
+    response = client.get(
+        "/img", query_string={"url": f"{upstream}/png"}, headers={"If-None-Match": etag}
+    )
+    assert response.status_code == 304
+    assert response.data == b""
+    assert response.headers["ETag"] == etag
+
+    stale = client.get(
+        "/img", query_string={"url": f"{upstream}/png"}, headers={"If-None-Match": '"other"'}
+    )
+    assert stale.status_code == 200

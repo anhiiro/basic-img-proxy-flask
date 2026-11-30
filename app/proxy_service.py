@@ -34,6 +34,8 @@ ALLOWED_IMAGE_TYPES = {
 MAX_REDIRECTS = 5
 REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 CHUNK_SIZE = 64 * 1024
+# Browser cache lifetime for cached images when the cache has no TTL.
+DEFAULT_CLIENT_MAX_AGE = 86400
 
 PASSTHROUGH_RESPONSE_HEADERS = {
     "content-length",
@@ -166,6 +168,13 @@ def open_upstream(
 def cached_result(cache: ImageCache, entry, head_only: bool = False) -> dict:
     if head_only:
         entry.close()
+
+    # Let clients cache the image for as long as our own copy stays valid.
+    if cache.ttl_seconds:
+        max_age = max(0, int(cache.ttl_seconds - (time.time() - entry.created_at)))
+    else:
+        max_age = DEFAULT_CLIENT_MAX_AGE
+
     return {
         # An empty list (not b"") so the declared Content-Length is kept.
         "body": [] if head_only else cache.read_body(entry),
@@ -173,7 +182,10 @@ def cached_result(cache: ImageCache, entry, head_only: bool = False) -> dict:
         "headers": [
             ("Content-Type", entry.content_type),
             ("Content-Length", str(entry.size)),
+            ("Cache-Control", f"public, max-age={max_age}"),
+            ("ETag", f'"{entry.etag}"'),
         ],
+        "close": entry.close,
     }
 
 

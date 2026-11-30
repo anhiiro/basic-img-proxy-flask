@@ -93,6 +93,17 @@ def proxy_image():
     if "error" in result:
         return jsonify(result["error"]), result["status_code"]
 
+    headers = dict(result["headers"])
+    etag = headers.get("ETag", "").strip('"')
+    if etag and request.if_none_match.contains(etag):
+        # The client already has this version: release the open cache file
+        # and answer without a body.
+        result["close"]()
+        return Response(
+            status=304,
+            headers={key: headers[key] for key in ("ETag", "Cache-Control")},
+        )
+
     return Response(
         result["body"],
         status=result["status_code"],
