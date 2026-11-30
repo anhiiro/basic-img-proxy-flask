@@ -50,3 +50,61 @@ Notes:
 
 CI builds the image and checks that it becomes healthy, runs as the
 unprivileged user, can write only to the cache volume, and blocks SSRF.
+
+## nginx reverse proxy
+
+[deploy/nginx/](deploy/nginx/) contains:
+
+| File | Purpose |
+|---|---|
+| `img-proxy.conf` | Production template: HTTP→HTTPS redirect, TLS, HTTP/2, rate limiting |
+| `img-proxy-proxy.conf` | Shared proxy settings (timeouts, headers, limits), included by both configs |
+| `compose.conf` | Plain-HTTP config used by `docker compose --profile nginx` |
+| `enable-cache.py` | Prints `img-proxy.conf` with the optional nginx cache enabled (used by CI) |
+
+Install on a host running nginx:
+
+```bash
+sudo cp deploy/nginx/img-proxy-proxy.conf /etc/nginx/snippets/
+sudo cp deploy/nginx/img-proxy.conf /etc/nginx/conf.d/img-proxy.conf
+# edit server_name and the certificate paths, then
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+Run the app with `TRUSTED_PROXIES=1` so it trusts nginx's `X-Forwarded-*`
+headers (and nothing else).
+
+What the config does:
+
+- **Timeouts:** `proxy_read_timeout` is 100 s, above `DNS_TIMEOUT +
+  DOWNLOAD_DEADLINE` (65 s by default). Raise it if you raise those settings,
+  or nginx answers slow downloads with 504.
+- **Rate limiting:** 20 requests/s per client IP with a burst of 40, and 20
+  concurrent connections per IP. Excess requests get `429`.
+- **Methods:** only `GET` (and `HEAD`) reach the app; anything else gets 403.
+
+### With docker compose
+
+```bash
+TRUSTED_PROXIES=1 docker compose --profile nginx up -d --build
+curl http://127.0.0.1/health
+```
+
+nginx listens on port 80 (`NGINX_PORT` to change it) and forwards to the app
+container. It speaks plain HTTP: terminate TLS in front of it (load balancer,
+CDN) or adapt `img-proxy.conf`.
+
+### nginx cache (optional)
+
+The app already caches on disk. nginx can add a second, in-memory-indexed
+layer in front of it. Uncomment the `proxy_cache_path` line and the
+`proxy_cache*` block in `img-proxy.conf`. It honors the `Cache-Control` and
+`ETag` headers the app sends.
+
+The block includes `proxy_cache_convert_head off` and keys the cache on the
+request method. Without that, nginx turns `HEAD` into `GET` when caching, and
+the app would download the full image for every `HEAD` request.
+
+CI checks both variants of the template with `nginx -t` and runs the compose
+stack with nginx: health, SSRF blocking, method restriction and rate limiting
+(a burst of 120 requests must produce some `429`).

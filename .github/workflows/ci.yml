@@ -75,7 +75,10 @@ jobs:
         run: docker build -t img-proxy-flask:ci .
       - name: Start container
         run: |
-          docker run -d --name img-proxy -p 127.0.0.1:8080:8080             --read-only --tmpfs /tmp --cap-drop ALL             --security-opt no-new-privileges:true             -v img-proxy-cache:/data/cache img-proxy-flask:ci
+          docker run -d --name img-proxy -p 127.0.0.1:8080:8080 \
+            --read-only --tmpfs /tmp --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            -v img-proxy-cache:/data/cache img-proxy-flask:ci
       - name: Wait until healthy
         run: |
           for i in $(seq 30); do
@@ -97,3 +100,41 @@ jobs:
       - name: Container logs
         if: always()
         run: docker logs img-proxy
+
+  nginx:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test production template (with and without the optional cache)
+        run: |
+          mkdir -p certs
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=img.example.com" \
+            -keyout certs/privkey.pem -out certs/fullchain.pem 2>/dev/null
+          python3 deploy/nginx/enable-cache.py > img-proxy-cached.conf
+          for conf in deploy/nginx/img-proxy.conf img-proxy-cached.conf; do
+            echo "nginx -t: $conf"
+            docker run --rm \
+              -v "$PWD/$conf:/etc/nginx/conf.d/default.conf:ro" \
+              -v "$PWD/deploy/nginx/img-proxy-proxy.conf:/etc/nginx/snippets/img-proxy-proxy.conf:ro" \
+              -v "$PWD/certs:/etc/letsencrypt/live/img.example.com:ro" \
+              nginx:stable-alpine nginx -t
+          done
+      - name: Start compose with nginx
+        env:
+          TRUSTED_PROXIES: "1"
+        run: docker compose --profile nginx up -d --build --wait
+      - name: Check requests through nginx
+        run: |
+          curl -sf http://127.0.0.1/health
+          # SSRF guard still applies behind nginx.
+          test "$(curl -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1/img?url=http://127.0.0.1/health')" = "403"
+          # Only GET/HEAD are allowed.
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1/health)" = "403"
+          # A burst well above the limit must be partly rejected with 429.
+          seq 120 | xargs -P 30 -I{} curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1/health > codes.txt
+          sort codes.txt | uniq -c
+          grep -qx 429 codes.txt
+          grep -qx 200 codes.txt
+      - name: Compose logs
+        if: always()
+        run: docker compose --profile nginx logs
