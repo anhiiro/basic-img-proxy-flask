@@ -63,3 +63,37 @@ jobs:
       - name: Stop gunicorn
         if: always()
         run: if [ -f gunicorn.pid ]; then kill "$(cat gunicorn.pid)"; fi
+
+  docker:
+    # Builds the image and checks it with the same hardening as compose.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate compose file
+        run: docker compose config --quiet
+      - name: Build image
+        run: docker build -t img-proxy-flask:ci .
+      - name: Start container
+        run: |
+          docker run -d --name img-proxy -p 127.0.0.1:8080:8080             --read-only --tmpfs /tmp --cap-drop ALL             --security-opt no-new-privileges:true             -v img-proxy-cache:/data/cache img-proxy-flask:ci
+      - name: Wait until healthy
+        run: |
+          for i in $(seq 30); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' img-proxy)
+            [ "$status" = "healthy" ] && break
+            sleep 2
+          done
+          docker inspect -f '{{.State.Health.Status}}' img-proxy | grep -qx healthy
+      - name: Check container
+        run: |
+          curl -sf http://127.0.0.1:8080/health
+          # Runs as the unprivileged user.
+          test "$(docker exec img-proxy id -u)" = "10001"
+          # The cache volume is writable, the image filesystem is not.
+          docker exec img-proxy touch /data/cache/.write-test
+          ! docker exec img-proxy touch /srv/img-proxy/.write-test
+          # SSRF guard rejects the container's own address.
+          test "$(curl -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:8080/img?url=http://127.0.0.1:8080/health')" = "403"
+      - name: Container logs
+        if: always()
+        run: docker logs img-proxy
