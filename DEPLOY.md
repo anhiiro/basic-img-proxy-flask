@@ -108,3 +108,49 @@ the app would download the full image for every `HEAD` request.
 CI checks both variants of the template with `nginx -t` and runs the compose
 stack with nginx: health, SSRF blocking, method restriction and rate limiting
 (a burst of 120 requests must produce some `429`).
+
+## systemd (without Docker)
+
+Run gunicorn directly on the host, behind the nginx config above.
+[deploy/systemd/img-proxy.service](deploy/systemd/img-proxy.service) expects
+the app in `/opt/img-proxy-flask` and its settings in
+`/etc/img-proxy/img-proxy.env`.
+
+```bash
+# 1. Service user and code
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin img-proxy
+sudo mkdir -p /opt/img-proxy-flask
+sudo cp -r app gunicorn.conf.py requirements.txt /opt/img-proxy-flask/
+sudo python3 -m venv /opt/img-proxy-flask/.venv
+sudo /opt/img-proxy-flask/.venv/bin/pip install -r /opt/img-proxy-flask/requirements.txt
+
+# 2. Settings (may contain secrets, so readable by the service group only)
+sudo install -d -m 0750 -g img-proxy /etc/img-proxy
+sudo install -m 0640 -g img-proxy deploy/systemd/img-proxy.env.example /etc/img-proxy/img-proxy.env
+sudoedit /etc/img-proxy/img-proxy.env      # set SIGNING_KEY etc.
+
+# 3. Unit
+sudo cp deploy/systemd/img-proxy.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now img-proxy
+curl http://127.0.0.1:8080/health
+```
+
+Operations:
+
+- `sudo systemctl reload img-proxy` reloads gunicorn gracefully (`SIGHUP`),
+  for example after updating the code in `/opt/img-proxy-flask`.
+- `journalctl -u img-proxy -f` shows the access and error logs.
+- The cache lives in `/var/cache/img-proxy`. systemd creates it
+  (`CacheDirectory=`), owned by the service user.
+
+The unit is hardened. It drops all capabilities, uses
+`ProtectSystem=strict` (only the cache and runtime directories are writable),
+has a private `/tmp` and a system-call filter, among other settings. Check
+the result with `systemd-analyze security img-proxy`. Commented
+`IPAddressAllow`/`IPAddressDeny` lines add a kernel-level SSRF fence: enable
+them only if nginx reaches gunicorn through localhost.
+
+CI installs the app exactly like this on an Ubuntu runner. It starts and
+reloads the unit and checks health, SSRF blocking, and that the service runs
+as `img-proxy`.
