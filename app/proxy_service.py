@@ -201,6 +201,10 @@ def fetch_remote_image(
 ):
     """Fetch ``url`` and return either a body result or an error result.
 
+    A body result has ``body``, ``status_code``, ``headers`` and ``close``;
+    callers that do not consume ``body`` must call ``close()`` to release
+    the open cache file or upstream connection.
+
     :param timeout: per-connect / per-read socket timeout in seconds.
     :param max_bytes: maximum image size (0 = unlimited).
     :param deadline_seconds: maximum total download time (0 = 3x timeout).
@@ -260,6 +264,7 @@ def fetch_remote_image(
                 "status_code": 200,
                 "headers": [("Content-Type", content_type)]
                 + filter_response_headers(upstream.headers),
+                "close": lambda: None,
             }
 
         if cache is not None:
@@ -274,11 +279,21 @@ def fetch_remote_image(
             return cached_result(cache, entry)
 
         handed_off = True
+        body = raw_stream(upstream, session, max_bytes, deadline)
+
+        def close_stream(upstream=upstream):
+            # Closing a generator that never started skips its ``finally``,
+            # so release the upstream resources explicitly as well.
+            body.close()
+            upstream.close()
+            session.close()
+
         return {
-            "body": raw_stream(upstream, session, max_bytes, deadline),
+            "body": body,
             "status_code": 200,
             "headers": [("Content-Type", content_type)]
             + filter_response_headers(upstream.headers),
+            "close": close_stream,
         }
 
     except ImageTooLargeError:

@@ -37,6 +37,8 @@ class UpstreamHandler(BaseHTTPRequestHandler):
             self._send(200, "image/png", PNG_BODY)
         elif path == "/png-html-ext.html":
             self._send(200, "image/png", PNG_BODY)
+        elif path == "/png-etag":
+            self._send(200, "image/png", PNG_BODY, {"ETag": '"upstream-v1"'})
         elif path == "/svg":
             self._send(200, "image/svg+xml", b"<svg><script>alert(1)</script></svg>")
         elif path == "/html":

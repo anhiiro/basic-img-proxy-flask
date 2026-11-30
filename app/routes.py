@@ -101,7 +101,11 @@ def proxy_image():
         result["close"]()
         return Response(
             status=304,
-            headers={key: headers[key] for key in ("ETag", "Cache-Control")},
+            headers={
+                key: headers[key]
+                for key in ("ETag", "Cache-Control", "Expires", "Last-Modified")
+                if key in headers
+            },
         )
 
     return Response(

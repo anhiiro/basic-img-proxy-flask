@@ -255,3 +255,15 @@ def test_head_served_from_cache(make_client, upstream, allow_loopback):
     response = client.head("/img", query_string={"url": f"{upstream}/png"})
     assert response.status_code == 200
     assert response.headers["Content-Length"] == str(len(PNG_BODY))
+
+
+def test_conditional_request_on_streamed_response(make_client, upstream, allow_loopback):
+    """Upstream ETags are relayed when streaming; a matching If-None-Match
+    must yield 304 (this used to raise KeyError and return 500)."""
+    client = make_client()
+    url = f"{upstream}/png-etag"
+    assert get_img(client, url).headers["ETag"] == '"upstream-v1"'
+
+    response = get_img(client, url, headers={"If-None-Match": '"upstream-v1"'})
+    assert response.status_code == 304
+    assert response.data == b""
