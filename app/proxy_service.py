@@ -125,7 +125,12 @@ def raw_stream(upstream, session, max_bytes: int, deadline: float):
 
 
 def open_upstream(
-    session: requests.Session, url: str, timeout: int, deadline: float, allowed_hosts=()
+    session,
+    url: str,
+    timeout: int,
+    deadline: float,
+    allowed_hosts=(),
+    dns_timeout: float = 5.0,
 ):
     """GET the URL, following redirects manually.
 
@@ -133,9 +138,11 @@ def open_upstream(
     against the SSRF rules before any connection is made.
     """
     for _ in range(MAX_REDIRECTS + 1):
-        if time.monotonic() > deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             raise DeadlineExceededError()
-        validate_url(url, allowed_hosts)
+        host, ip = validate_url(url, allowed_hosts, min(dns_timeout, remaining))
+        session.pin(host, ip)
         upstream = session.get(
             url,
             headers=build_request_headers(url),
@@ -174,6 +181,7 @@ def fetch_remote_image(
     max_bytes: int = 0,
     deadline_seconds: float = 0,
     allowed_hosts=(),
+    dns_timeout: float = 5.0,
 ):
     """Fetch ``url`` and return either a body result or an error result.
 
@@ -181,6 +189,7 @@ def fetch_remote_image(
     :param max_bytes: maximum image size (0 = unlimited).
     :param deadline_seconds: maximum total download time (0 = 3x timeout).
     :param allowed_hosts: optional host allow-list, applied to every redirect hop.
+    :param dns_timeout: maximum time for each DNS lookup in seconds.
     """
     # Check the allow-list before the cache so that tightening it also
     # stops serving entries cached for hosts that are no longer allowed.
@@ -202,7 +211,7 @@ def fetch_remote_image(
     handed_off = False
 
     try:
-        upstream = open_upstream(session, url, timeout, deadline, allowed_hosts)
+        upstream = open_upstream(session, url, timeout, deadline, allowed_hosts, dns_timeout)
 
         # Never relay upstream error pages: their body and content type are
         # attacker-controlled (e.g. an HTML page served from our origin).

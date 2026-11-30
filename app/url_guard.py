@@ -5,14 +5,21 @@ Two layers are used:
 1. ``validate_url`` resolves the hostname up front and rejects URLs that
    point to non-public addresses. This gives a clear error early and is
    re-applied to every redirect hop.
-2. ``GuardedAdapter`` re-checks the *actual* peer address of every socket
-   the HTTP client opens. This closes the DNS-rebinding gap where a host
-   resolves to a public IP during validation and to a private IP when the
-   real connection is made.
+2. The address validated in step 1 is *pinned*: the HTTP client connects to
+   exactly that IP instead of resolving the hostname a second time, so DNS
+   rebinding cannot swap in a private address (TLS SNI and certificate
+   checks still use the original hostname). Each socket's peer address is
+   also re-checked at connect time, and connections to hosts that were not
+   validated are refused outright.
+
+DNS lookups run in a small thread pool so they can be bounded by a timeout;
+``socket.getaddrinfo`` itself has no timeout parameter.
 """
 
 import ipaddress
 import socket
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from urllib.parse import urlparse
 
 import requests
@@ -21,6 +28,11 @@ from urllib3.connection import HTTPConnection, HTTPSConnection
 from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 
 ALLOWED_SCHEMES = {"http", "https"}
+DEFAULT_DNS_TIMEOUT = 5.0
+
+# A lookup that times out keeps its worker thread busy until the OS resolver
+# gives up, so the pool is bounded to cap the number of such threads.
+_dns_pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix="dns")
 
 
 class UnsafeURLError(ValueError):
@@ -67,16 +79,28 @@ def is_host_allowed(host: str, allowed_hosts) -> bool:
     return False
 
 
-def resolve_host(host: str, port: int) -> list:
+def normalize_host(host: str) -> str:
+    return host.strip("[]").rstrip(".").lower()
+
+
+def resolve_host(host: str, port: int, timeout: float = DEFAULT_DNS_TIMEOUT) -> list:
+    """Resolve ``host`` within ``timeout`` seconds, keeping resolver order."""
+    future = _dns_pool.submit(socket.getaddrinfo, host, port, proto=socket.IPPROTO_TCP)
     try:
-        infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
-    except socket.gaierror as exc:
+        infos = future.result(timeout=timeout)
+    except FutureTimeoutError as exc:
+        future.cancel()
+        raise UnsafeURLError(f"DNS lookup timed out: {host}", 504) from exc
+    except (socket.gaierror, UnicodeError) as exc:
         raise UnsafeURLError(f"Cannot resolve host: {host}", 502) from exc
-    return sorted({info[4][0] for info in infos})
+    return list(dict.fromkeys(info[4][0] for info in infos))
 
 
-def validate_url(url: str, allowed_hosts=()) -> None:
-    """Raise UnsafeURLError unless the URL is safe to fetch."""
+def validate_url(url: str, allowed_hosts=(), dns_timeout: float = DEFAULT_DNS_TIMEOUT):
+    """Raise UnsafeURLError unless the URL is safe to fetch.
+
+    :return: ``(hostname, ip)`` - the validated address to connect to.
+    """
     try:
         parsed = urlparse(url)
         port = parsed.port
@@ -93,12 +117,14 @@ def validate_url(url: str, allowed_hosts=()) -> None:
         raise UnsafeURLError("Host is not in the allow-list")
 
     port = port or (443 if parsed.scheme == "https" else 80)
-    addresses = resolve_host(parsed.hostname, port)
+    addresses = resolve_host(parsed.hostname, port, dns_timeout)
 
     # Every resolved address must be public; otherwise an attacker could
     # publish a DNS record that mixes public and private addresses.
     if not addresses or not all(is_public_address(ip) for ip in addresses):
         raise UnsafeURLError("Destination address is not allowed")
+
+    return normalize_host(parsed.hostname), addresses[0]
 
 
 def _check_socket(sock: socket.socket) -> None:
@@ -108,45 +134,65 @@ def _check_socket(sock: socket.socket) -> None:
         raise BlockedAddressError(f"Connection to {peer_ip} is not allowed")
 
 
-class _GuardedHTTPConnection(HTTPConnection):
+class _PinnedConnectionMixin:
+    """Connect to the pinned IP of the host instead of resolving it again.
+
+    ``pinned_hosts`` maps a normalized hostname to its validated IP and is
+    bound per session by ``create_guarded_session``.
+    """
+
+    pinned_hosts: dict = {}
+
     def _new_conn(self):
-        sock = super()._new_conn()
+        pinned_ip = self.pinned_hosts.get(normalize_host(self._dns_host))
+        if pinned_ip is None:
+            # Fail closed: every connection must go through validate_url.
+            raise BlockedAddressError(f"Host {self._dns_host} was not validated")
+
+        # urllib3 connects to ``_dns_host`` while TLS (SNI and certificate
+        # verification) uses ``host``, so swapping only ``_dns_host`` keeps
+        # HTTPS correct for the original hostname.
+        original = self._dns_host
+        self._dns_host = pinned_ip
+        try:
+            sock = super()._new_conn()
+        finally:
+            self._dns_host = original
+
         _check_socket(sock)
         return sock
 
 
-class _GuardedHTTPSConnection(HTTPSConnection):
-    def _new_conn(self):
-        sock = super()._new_conn()
-        _check_socket(sock)
-        return sock
+class GuardedSession(requests.Session):
+    pinned_hosts: dict
+
+    def pin(self, host: str, ip: str) -> None:
+        self.pinned_hosts[normalize_host(host)] = ip
 
 
-class _GuardedHTTPConnectionPool(HTTPConnectionPool):
-    ConnectionCls = _GuardedHTTPConnection
-
-
-class _GuardedHTTPSConnectionPool(HTTPSConnectionPool):
-    ConnectionCls = _GuardedHTTPSConnection
-
-
-class GuardedAdapter(HTTPAdapter):
-    """HTTPAdapter whose connections refuse non-public peer addresses."""
-
-    def init_poolmanager(self, *args, **kwargs):
-        super().init_poolmanager(*args, **kwargs)
-        self.poolmanager.pool_classes_by_scheme = {
-            "http": _GuardedHTTPConnectionPool,
-            "https": _GuardedHTTPSConnectionPool,
-        }
-
-
-def create_guarded_session() -> requests.Session:
-    session = requests.Session()
+def create_guarded_session() -> GuardedSession:
+    session = GuardedSession()
     # Ignore HTTP(S)_PROXY env vars: a proxy would hide the real peer
     # address and bypass the socket-level check.
     session.trust_env = False
-    adapter = GuardedAdapter(max_retries=0)
+    session.pinned_hosts = {}
+
+    # Connection classes are created per session so that each one sees only
+    # the addresses validated for this session.
+    attrs = {"pinned_hosts": session.pinned_hosts}
+    http_conn = type("PinnedHTTPConnection", (_PinnedConnectionMixin, HTTPConnection), attrs)
+    https_conn = type("PinnedHTTPSConnection", (_PinnedConnectionMixin, HTTPSConnection), attrs)
+    pool_classes = {
+        "http": type("PinnedHTTPPool", (HTTPConnectionPool,), {"ConnectionCls": http_conn}),
+        "https": type("PinnedHTTPSPool", (HTTPSConnectionPool,), {"ConnectionCls": https_conn}),
+    }
+
+    class _Adapter(HTTPAdapter):
+        def init_poolmanager(self, *args, **kwargs):
+            super().init_poolmanager(*args, **kwargs)
+            self.poolmanager.pool_classes_by_scheme = pool_classes
+
+    adapter = _Adapter(max_retries=0)
     session.mount("http://", adapter)
     session.mount("https://", adapter)
     return session

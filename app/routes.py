@@ -60,6 +60,7 @@ def proxy_image():
         max_bytes=current_app.config["MAX_IMAGE_BYTES"],
         deadline_seconds=current_app.config["DOWNLOAD_DEADLINE"],
         allowed_hosts=current_app.config["ALLOWED_HOSTS"],
+        dns_timeout=current_app.config["DNS_TIMEOUT"],
     )
 
     if "error" in result:

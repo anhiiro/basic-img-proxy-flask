@@ -27,6 +27,7 @@ def create_app():
     app.config["HOST"] = os.getenv("HOST", "127.0.0.1")
     app.config["PORT"] = int(os.getenv("PORT", "8080"))
     app.config["PROXY_TIMEOUT"] = int(os.getenv("PROXY_TIMEOUT", "20"))
+    app.config["DNS_TIMEOUT"] = float(os.getenv("DNS_TIMEOUT", "5"))
     app.config["MAX_IMAGE_BYTES"] = int(os.getenv("MAX_IMAGE_BYTES", str(10 * 1024 * 1024)))
     app.config["DOWNLOAD_DEADLINE"] = float(os.getenv("DOWNLOAD_DEADLINE", "60"))
     # Optional shared secret; when set, /img requires it (see routes.py).
